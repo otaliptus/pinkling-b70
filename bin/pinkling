@@ -9,21 +9,22 @@ base_url=${PINKLING_BASE_URL:-"http://127.0.0.1:$port/v1"}
 ctx=${CTX:-262144}
 max_out=${MAX_OUTPUT:-65536}
 effort=${EFFORT:-high}
-agent_dir=${PI_CODING_AGENT_DIR:-"$HOME/.pinkling/agent"}
+agent_dir=${PINKLING_AGENT_DIR:-"$HOME/.pinkling/agent"}
 
 usage() {
     cat <<'EOF'
 Usage:
-  pinkling [pi flags/prompt...]     Launch `pi` wired to local B70 Inkling (auto-configures profile & extension)
+  pinkling [pi flags/prompt...]     Launch `pi` in an isolated ~/.pinkling/agent profile (never touches ~/.pi/agent)
   pinkling serve [--detach]         Start the B70 NextSYCL + DSpark server (KV=q8, CTX=262144, EFFORT=high)
   pinkling stop                     Stop the running pinkling-b70 container
   pinkling status                   Query server /health and /status (live KV tokens & prompt cache)
-  pinkling install-user             Install pinkling provider, compaction settings & extension into ~/.pi/agent
+  pinkling install-user [--with-ext] Non-destructively merge `providers.pinkling` into ~/.pi/agent/models.json
   pinkling bench [bench args...]    Run the multi-turn B70 TTFT / KV-hit / decode benchmark
 
 Environment:
   API_KEY_FILE / PINKLING_API_KEY   Bearer token file or raw token for the local server
   RUNTIME, TARGET, DRAFT            Paths used by `pinkling serve` (see `scripts/serve-b70.sh --help`)
+  PINKLING_AGENT_DIR                Isolated profile dir for `pinkling` (default: ~/.pinkling/agent)
   PORT (18081), BIND_HOST (127.0.0.1), CTX (262144), KV (q8|f16), EFFORT (low|medium|high|max)
 EOF
 }
@@ -41,11 +42,13 @@ resolve_key() {
     exit 1
 }
 
-write_profile() {
+write_isolated_profile() {
     local dst=$1
     mkdir -p "$dst/extensions"
     cp -f "$repo_root/extensions/pinkling-ext.js" "$dst/extensions/pinkling-ext.js"
-    cp -f "$repo_root/config/settings.json" "$dst/settings.json"
+    if [[ ! -e "$dst/settings.json" ]]; then
+        cp "$repo_root/config/settings.json" "$dst/settings.json"
+    fi
     cat >"$dst/models.json" <<JSON
 {
   "providers": {
@@ -75,6 +78,55 @@ write_profile() {
 JSON
 }
 
+merge_user_profile() {
+    local dst=$1
+    local with_ext=${2:-0}
+    mkdir -p "$dst"
+    python3 - "$dst/models.json" "$base_url" "$ctx" "$max_out" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+
+models_path = Path(sys.argv[1])
+base_url, ctx, max_out = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+
+data = {}
+if models_path.exists():
+    shutil.copy2(models_path, models_path.with_suffix(".json.bak"))
+    data = json.loads(models_path.read_text(encoding="utf-8"))
+
+providers = data.setdefault("providers", {})
+providers["pinkling"] = {
+    "baseUrl": base_url,
+    "api": "openai-completions",
+    "apiKey": "$PINKLING_API_KEY",
+    "models": [
+        {
+            "id": "inkling-2-mini",
+            "name": "Inkling 2 Mini (pi-adapted, B70 NextSYCL + DSpark)",
+            "reasoning": True,
+            "input": ["text"],
+            "contextWindow": ctx,
+            "maxTokens": max_out,
+            "compat": {
+                "supportsReasoningEffort": True,
+                "supportsDeveloperRole": False,
+                "maxTokensField": "max_tokens",
+            },
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        }
+    ],
+}
+models_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+    if [[ ! -e "$dst/settings.json" ]]; then
+        cp "$repo_root/config/settings.json" "$dst/settings.json"
+    fi
+    if [[ $with_ext == 1 ]]; then
+        mkdir -p "$dst/extensions"
+        cp -f "$repo_root/extensions/pinkling-ext.js" "$dst/extensions/pinkling-ext.js"
+    fi
+}
+
 case ${1:-} in
     -h|--help|help)
         usage
@@ -99,9 +151,12 @@ case ${1:-} in
         exit 0
         ;;
     install-user)
-        write_profile "$HOME/.pi/agent"
-        echo "Installed pinkling config and extension into $HOME/.pi/agent"
-        echo "Run with: PINKLING_API_KEY=... pi --model pinkling/inkling-2-mini --thinking $effort"
+        shift
+        with_ext=0
+        [[ ${1:-} == --with-ext || ${1:-} == --with-extension ]] && with_ext=1
+        merge_user_profile "$HOME/.pi/agent" "$with_ext"
+        echo "Merged providers.pinkling into $HOME/.pi/agent/models.json (existing providers & settings.json preserved)."
+        echo "Run with: PINKLING_API_KEY=... pi --model pinkling/inkling-2-mini --thinking $effort --extension $repo_root/extensions/pinkling-ext.js"
         exit 0
         ;;
     bench)
@@ -113,6 +168,6 @@ esac
 
 command -v pi >/dev/null 2>&1 || { echo "pinkling: 'pi' (@earendil-works/pi-coding-agent) not found in PATH" >&2; exit 1; }
 resolve_key
-write_profile "$agent_dir"
+write_isolated_profile "$agent_dir"
 export PI_CODING_AGENT_DIR="$agent_dir"
 exec pi --model pinkling/inkling-2-mini --thinking "$effort" "$@"
