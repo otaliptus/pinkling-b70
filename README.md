@@ -5,6 +5,8 @@ Empirical single-GPU [`pi`](https://www.npmjs.com/package/@earendil-works/pi-cod
 - Machine-readable empirical tables: [`bench/results/b70_ablation_metrics.json`](bench/results/b70_ablation_metrics.json)
 - Full ablation & kernel report: [`docs/REPORT.md`](docs/REPORT.md)
 
+![Speed and Prefill vs Context on 1x Intel Arc Pro B70](docs/speed-vs-context.png)
+
 ---
 
 ## 1. Multi-Turn `pi` Tool-Loop Benchmark (`1x Arc Pro B70 32 GB`)
