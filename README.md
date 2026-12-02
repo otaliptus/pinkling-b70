@@ -50,6 +50,7 @@ Protocol (`bench/pi_speed_bench.py`): OpenAI `/v1/chat/completions` (`stream: tr
 | **Multi-turn `convo` (`8` convos, `24` checked turns)** | `23 / 24` (`95.8 %`) | **`24 / 24` (`100.0 %`)** |
 | **Long-context suite (`8K`, `32K`, `64K` — `21` items)** | **`21 / 21`** (`93.7–160.4 tok/s`) | **`21 / 21`** (`101.7–175.4 tok/s`) |
 | **`103K` & `206.6K` 7%-depth needle retrieval (`temp=0`)** | `103K` PASS @ `108.0 tok/s` | **`103K` PASS @ `138.4 tok/s` · `206.6K` PASS @ `112.6` client / `101.6` engine `tok/s`** |
+| **Terminal-Bench 4.1 (`tb41-sub10`, Harbor `0.27.0` `--agent pi`)** | — | **`1 / 10` (`10.0 %`)** in **`1h 49m 24s`** (`315` turns, `513.4K` out tok @ **`132.8 tok/s` pooled / `150.3` med**, `0.50 s` med TTFT up to **`224.4K` ctx**, `99.4 %` KV reuse) — matches upstream `10.0 %` (`2h`) & beats `6.7 %` (`256K`) |
 
 ---
 

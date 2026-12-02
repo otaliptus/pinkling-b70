@@ -135,3 +135,31 @@ Each candidate below was evaluated with 3 alternating A/B pairs against `c25` an
 | **`sub32k-pi.gguf` drafter head rebuild** | Re-rank DSpark's `32,768`-row static head using `pi` multi-turn coding token frequencies (`5.4–9.5 %` static OOV) | `CLI 40K q8`: `144.69 -> 151.06 tok/s` (`+4.4 %`), **but** `CLI 8K q8`: `168.18 -> 163.65 tok/s` (`-2.7 %`) and `Served 40K`: `175.39 -> 174.33 tok/s` (`-0.6 %`) | Patch `0062`'s dynamic GPU `DsOov` (`MAX_OOV = 8,192`) already loads session OOV rows into VRAM after Turn 1; replacing general BPE tokens hurt Turn-1/short-context coverage. |
 | **`DRAFTS = 5, PMIN = 0.65`** | Shorter verify batch (`T = 6`) reduces wasted FLOPs on rejections | CLI geomean (`8K/40K/100K`): `153.82 -> 148.62 tok/s` (**`-3.4 %`**) | High `82–90 %` DSpark acceptance makes `6` proposals net-positive at every depth. |
 | **`DRAFTS = 7, PMIN = 0.60`** | Wider verify batch (`T = 8`) amortizes `100K` KV reads | `CLI 100K q8`: `114.24 -> 117.77 tok/s` (`+3.1 %`), **but** `CLI 40K q8`: `151.99 -> 139.04 tok/s` (**`-8.5 %`**) and served turn wall: `1.66 s -> 1.71 s` (`+3.0 %`) | Extra `T = 8` SYCL graph capture + wider verify compute when acceptance dips below `0.65` outweighed the `100K` bandwidth saving. Kept `(DRAFTS = 6, DRAFT_PMIN = 0.65)`. |
+
+---
+
+## 7. Terminal-Bench 4.1 (`tb41-sub10`) End-to-End Harbor Evaluation
+
+Evaluated via `harbor 0.27.0` (`--agent pi`, `reasoning_effort = "high"`, `context_window = 262144`, `max_output_tokens = 65536`, `max_turns = 100`, `--n-concurrent 1`, `DOCKER_NETWORK=pinkling-net` via [`config/harbor-pinkling-net.yaml`](../config/harbor-pinkling-net.yaml)) on the 10-task `terminal-bench@v4.1.0` subset (`tb41-sub10`) from `harness-hub/Inkling-2-Mini-pi-adapted`:
+
+- **Score:** **`1 / 10` (`10.0 %`, `0` exceptions)** — matches upstream `Inkling-2-Mini` (`10.0 %`) and `Inkling-2-Mini-pi-adapted` (`10.0 %` @ `131K/2h`, `6.7 %` @ `256K/6h`), solving `embedding-drift-monitor` in **`8.17 min`** (`19` steps, `17` tool calls, `24,557` output tokens; vs `19 min` on the upstream `pi-adapted` card and `35 min` for base).
+- **Aggregate B70 engine telemetry across all 10 tasks (`1h 49m 24s` total job wall including Docker builds & verifiers):**
+  - **Model turns:** `315` (`19,675,540` cumulative input prompt tokens, **`513,401` generated output tokens** in `3,864.8 s` GPU decode)
+  - **Engine decode throughput:** **`132.84 tok/s` pooled** (`150.26 tok/s` median turn, **`251.57 tok/s` max**)
+  - **Incremental prefill / read time:** `250.8 s` total across all `315` turns (**`0.50 s` median**, `1.30 s` p90)
+  - **Peak prompt context:** **`224,402` tokens** (`telecom-entity-resolution`, `100` tool calls completed in `28.82 min`, `0` compactions)
+  - **KV prefix reuse:** **`99.4 %` (`313 / 315`)** — **`91.1 %` (`287 / 315`) `live` VRAM hits** + `8.3 %` (`26 / 315`) `PromptCache` hits
+  - **DSpark acceptance:** **`341,956 / 415,223` (`82.35 %`)**
+
+| Task (`terminal-bench@v4.1.0`) | Reward | Total Wall (`min`) | Steps / Tools | Cumulative Input Tok | Generated Output Tok |
+|---|---:|---:|---:|---:|---:|
+| `bun-sourcemap-leak` | `0.0` | `7.06 m` | `35` / `33` | `1,189,741` | `40,996` |
+| **`embedding-drift-monitor`** | **`1.0`** | **`8.17 m`** | **`19` / `17`** | **`356,249`** | **`24,557`** |
+| `foodstuff-beta-activity` | `0.0` | `8.95 m` | `23` / `21` | `641,619` | `57,649` |
+| `html-js-filter` | `0.0` | `11.79 m` | `14` / `12` | `397,134` | `41,489` |
+| `lake-temp-glm` | `0.0` | `7.30 m` | `15` / `13` | `189,660` | `12,424` |
+| `mvcc-lsm-compaction` | `0.0` | `9.31 m` | `19` / `18` | `504,779` | `34,814` |
+| `react-lead-form` | `0.0` | `16.57 m` | `59` / `57` | `4,432,386` | `103,886` |
+| `roy-polymorph-cn` | `0.0` | `4.59 m` | `13` / `11` | `194,306` | `24,443` |
+| `session-window-debug` | `0.0` | `6.84 m` | `27` / `31` | `828,663` | `44,334` |
+| `telecom-entity-resolution` | `0.0` | `28.82 m` | `101` / `100` | `10,941,003` | `128,809` |

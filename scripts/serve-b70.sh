@@ -14,7 +14,8 @@ Required environment variables (or place files in ./runtime-b70 and ./models):
 
 Optional tuning knobs:
   PORT             Host port (default: 18081)
-  BIND_HOST        Host bind IP (default: 127.0.0.1; set 172.17.0.1 or 0.0.0.0 for Docker sandboxes)
+  BIND_HOST        Host bind IP (default: 127.0.0.1)
+  DOCKER_NETWORK   Optional external Docker network to attach the server container to (e.g. pinkling-net for Harbor)
   KV               Target full-attention KV format: q8 (default, 153-174 tok/s, up to 672K ctx) or f16 (bit-exact)
   CTX              Context window in tokens (default: 262144; max 688128 on q8 w/ DSpark, 375808 on f16)
   EFFORT           Server default reasoning effort: low | medium | high | max (default: high = 0.9)
@@ -85,6 +86,10 @@ if [[ ${DETACH:-0} == 1 ]]; then
     echo -n "Waiting for $name on http://$health_host:$port/health "
     for _ in $(seq 1 90); do
         if curl -sf "http://$health_host:$port/health" >/dev/null 2>&1; then
+            if [[ -n ${DOCKER_NETWORK:-} ]]; then
+                docker network inspect "$DOCKER_NETWORK" >/dev/null 2>&1 || docker network create "$DOCKER_NETWORK" >/dev/null
+                docker network connect "$DOCKER_NETWORK" "$name" 2>/dev/null || true
+            fi
             echo " ready."
             exit 0
         fi

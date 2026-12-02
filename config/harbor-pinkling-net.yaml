@@ -1,0 +1,8 @@
+services:
+  main:
+    networks:
+      default: {}
+      pinkling-net: {}
+networks:
+  pinkling-net:
+    external: true
