@@ -1,0 +1,30 @@
+{
+  "providers": {
+    "pinkling": {
+      "baseUrl": "http://127.0.0.1:18081/v1",
+      "api": "openai-completions",
+      "apiKey": "$PINKLING_API_KEY",
+      "models": [
+        {
+          "id": "inkling-2-mini",
+          "name": "Inkling 2 Mini (pi-adapted, B70 NextSYCL + DSpark)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 262144,
+          "maxTokens": 65536,
+          "compat": {
+            "supportsReasoningEffort": true,
+            "supportsDeveloperRole": false,
+            "maxTokensField": "max_tokens"
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,863 @@
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 5ab9020741ddf95aad065d61c15d03c1988aaf59..1dbe0e241936f565ebbfd534d8bd1422cb835fe8 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -445,6 +445,48 @@ impl DevBuf {
+         check(g.api, unsafe { (g.api.copy_from)(g.raw, dst.as_mut_ptr().cast(), self.ptr.cast::<u8>().add(at).cast(), dst.len()) }, "copying from the GPU")?;
+         g.sync()
+     }
++    /// Queues `[at, at + dst.len())` into `dst` on the in-order queue without waiting.
++    ///
++    /// # Safety
++    /// The caller must keep `dst`'s backing memory alive and untouched until `self.gpu().sync()` completes.
++    /// On an enqueue error this method synchronizes the queue before returning.
++    pub unsafe fn read_queued(&self, at: usize, dst: &mut [u8]) -> Result<()> {
++        if dst.is_empty() {
++            return Ok(());
++        }
++        if let Err(e) = self.bounds(at, dst.len()) {
++            let _ = self.gpu.sync();
++            return Err(e);
++        }
++        let g = &self.gpu;
++        let rc = unsafe { (g.api.copy_from)(g.raw, dst.as_mut_ptr().cast(), self.ptr.cast::<u8>().add(at).cast(), dst.len()) };
++        if rc != 0 {
++            let _ = g.sync();
++            return check(g.api, rc, "copying from the GPU");
++        }
++        Ok(())
++    }
++    /// Queues `src` into `[at, at + src.len())` on the in-order queue without waiting.
++    ///
++    /// # Safety
++    /// The caller must keep `src`'s backing memory alive and unmutated until `self.gpu().sync()` completes.
++    /// On an enqueue error this method synchronizes the queue before returning.
++    pub unsafe fn write_queued(&self, at: usize, src: &[u8]) -> Result<()> {
++        if src.is_empty() {
++            return Ok(());
++        }
++        if let Err(e) = self.bounds(at, src.len()) {
++            let _ = self.gpu.sync();
++            return Err(e);
++        }
++        let g = &self.gpu;
++        let rc = unsafe { (g.api.copy_to)(g.raw, self.ptr.cast::<u8>().add(at).cast(), src.as_ptr().cast(), src.len()) };
++        if rc != 0 {
++            let _ = g.sync();
++            return check(g.api, rc, "copying to the GPU");
++        }
++        Ok(())
++    }
+     pub fn fill(&self, v: u8) -> Result<()> {
+         let g = &self.gpu;
+         // SAFETY: the whole buffer.
+diff --git a/crates/tok/src/lib.rs b/crates/tok/src/lib.rs
+index c1479696e6c2b1535299451937fa334e666ee281..ca1a26c82fa6fcbb6df70d285150763b1eca2b59 100644
+--- a/crates/tok/src/lib.rs
++++ b/crates/tok/src/lib.rs
+@@ -364,18 +364,31 @@ impl Tokenizer {
+     /// Text to ids; special tokens in the text become their ids (as llama.cpp's parse_special).
+     pub fn encode(&self, text: &str) -> Vec<u32> {
+         let mut out = Vec::new();
+-        let mut rest = text;
+-        while !rest.is_empty() {
+-            // the earliest special token (longest at a position wins: the list is sorted longest first)
+-            let next = self.special.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id))).min_by_key(|(p, l, _)| (*p, std::cmp::Reverse(*l)));
++        let mut active: Vec<(&str, usize, u32, usize)> = self.special.iter()
++            .filter(|(s, _)| !s.is_empty())
++            .filter_map(|(s, id)| text.find(s.as_str()).map(|p| (s.as_str(), s.len(), *id, p)))
++            .collect();
++        let mut offset = 0usize;
++        while offset < text.len() {
++            active.retain_mut(|(s, _, _, pos)| {
++                if *pos < offset {
++                    match text[offset..].find(*s) {
++                        Some(rel) => *pos = offset + rel,
++                        None => return false,
++                    }
++                }
++                true
++            });
++            // the earliest special token (longest at a position wins)
++            let next = active.iter().copied().min_by_key(|(_, l, _, pos)| (*pos, std::cmp::Reverse(*l)));
+             match next {
+-                Some((p, l, id)) => {
+-                    self.encode_plain(&rest[..p], &mut out);
++                Some((_, l, id, pos)) => {
++                    self.encode_plain(&text[offset..pos], &mut out);
+                     out.push(id);
+-                    rest = &rest[p + l..];
++                    offset = pos + l;
+                 }
+                 None => {
+-                    self.encode_plain(rest, &mut out);
++                    self.encode_plain(&text[offset..], &mut out);
+                     break;
+                 }
+             }
+@@ -383,6 +396,30 @@ impl Tokenizer {
+         out
+     }
+ 
++    /// Encodes `text`, reusing `prev_ids` when `text` starts with `prev_text` and `prev_text` ends at an unambiguous
++    /// special-token barrier (cannot overlap with any preceding or following special token).
++    pub fn encode_extending(&self, text: &str, prev: Option<(&str, &[u32])>) -> Vec<u32> {
++        if let Some((pt, pids)) = prev {
++            if !pt.is_empty() && text.starts_with(pt) {
++                if let Some((s, _)) = self.special.iter().find(|(s, _)| !s.is_empty() && pt.ends_with(s.as_str())) {
++                    let s = s.as_str();
++                    let isolated = !self.special.iter().any(|(other, _)| {
++                        let o = other.as_str();
++                        (o.len() > s.len() && o.starts_with(s))
++                            || (1..s.len()).any(|k| s.is_char_boundary(k) && o.ends_with(&s[..k]))
++                    });
++                    if isolated {
++                        let mut out = Vec::with_capacity(pids.len() + (text.len() - pt.len()) / 3);
++                        out.extend_from_slice(pids);
++                        out.extend(self.encode(&text[pt.len()..]));
++                        return out;
++                    }
++                }
++            }
++        }
++        self.encode(text)
++    }
++
+     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+         if self.sentencepiece {
+             if text.is_empty() {
+@@ -1002,11 +1039,11 @@ pub fn inkling_chat(messages: &[Message], effort: Effort, tools: &[String]) -> S
+         let role = match m.role {
+             "user" => "<|message_user|>",
+             "assistant" => "<|message_model|>",
+-            "system" => "<|message_system|>",
++            "system" | "developer" => "<|message_system|>",
+             "tool" => "<|message_tool|>",
+             _ => continue,
+         };
+-        if !effort_done && m.role != "system" {
++        if !effort_done && !matches!(m.role, "system" | "developer") {
+             s += &effort_msg;
+             effort_done = true;
+         }
+@@ -1701,8 +1738,60 @@ mod hf_json_tests {
+         let (_, c, _) = crate::inkling_channels(call);
+         assert_eq!(crate::tool_calls(&c).1, vec![crate::ToolCall { name: "weather".into(), args: vec![("city".into(), "Paris".into())] }]);
+         let tool = r#"{"type": "function", "function": {"name": "weather", "description": "Now.", "parameters": {"type": "object"}}}"#.to_string();
+-        let p = crate::inkling_chat(&[m("user", "Hi")], crate::Effort::Low, &[tool]);
++        let p = crate::inkling_chat(&[m("user", "Hi")], crate::Effort::Low, &[tool.clone()]);
+         assert!(p.starts_with("<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Now.\",\"name\":\"weather\",\"parameters\":{\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>"));
++        // developer role (sent by OpenAI-compatible reasoning harnesses such as pi) renders identically to system,
++        // including placement before the Thinking effort level system message, with and without tools
++        let p_sys = crate::inkling_chat(&[m("system", "Use read."), m("user", "Hi")], crate::Effort::High, &[]);
++        let p_dev = crate::inkling_chat(&[m("developer", "Use read."), m("user", "Hi")], crate::Effort::High, &[]);
++        assert_eq!(p_dev, p_sys);
++        assert_eq!(p_dev, "<|message_system|><|content_text|>Use read.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
++                           <|message_user|><|content_text|>Hi<|end_message|>");
++        let p_sys_tools = crate::inkling_chat(&[m("system", "Use read."), m("developer", "Be concise."), m("user", "Hi")], crate::Effort::Medium, &[tool.clone()]);
++        assert_eq!(p_sys_tools, "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Now.\",\"name\":\"weather\",\"parameters\":{\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>\
++                                 <|message_system|><|content_text|>Use read.<|end_message|><|message_system|><|content_text|>Be concise.<|end_message|>\
++                                 <|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>Hi<|end_message|>");
++        // parallel multi-tool-call roundtrip: 2 <content_invoke_tool_json> calls in one assistant turn + 2 tool replies,
++        // confirming inkling_channels -> tool_calls -> inkling_chat preserves exact pre-stop prefix for live KV reuse
++        let raw_multi = "<|message_model|><|content_thinking|>Read both files.<|end_message|>\
++                         <|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"a.py\"}}<|end_message|>\
++                         <|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"limit\":50,\"path\":\"b.py\"}}<|end_message|>\
++                         <|content_model_end_sampling|>";
++        let (r_multi, c_multi, ans_multi) = crate::inkling_channels(raw_multi);
++        assert!(ans_multi);
++        assert_eq!(r_multi, "Read both files.");
++        let (txt_multi, parsed_calls) = crate::tool_calls(&c_multi);
++        assert!(txt_multi.is_empty());
++        assert_eq!(parsed_calls.len(), 2);
++        let p_turn1 = crate::inkling_chat(&[m("user", "Inspect a.py and b.py")], crate::Effort::High, &[tool.clone()]);
++        let asst_msg = crate::Message { role: "assistant", content: "", reasoning: Some(&r_multi), calls: &parsed_calls };
++        let p_turn2 = crate::inkling_chat(
++            &[m("user", "Inspect a.py and b.py"), asst_msg, m("tool", "print(1)"), m("tool", "print(2)")],
++            crate::Effort::High,
++            &[tool],
++        );
++        let expected_prefix = format!("{p_turn1}{raw_multi}");
++        assert!(p_turn2.starts_with(&expected_prefix));
++        assert_eq!(&p_turn2[expected_prefix.len()..],
++                   "<|message_tool|>read<|content_text|>print(1)<|end_message|><|message_tool|>read<|content_text|>print(2)<|end_message|>");
++        // multi-special & overlapping-special encode + encode_extending exactness
++        let j = serde_json::json!({
++            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true},
++            "added_tokens": [
++                {"id": 10, "content": "<|end_message|>", "special": true},
++                {"id": 11, "content": "<|message_user|>", "special": true},
++                {"id": 12, "content": "<|message_user_long|>", "special": true},
++                {"id": 13, "content": "<|unused_999|>", "special": true}
++            ],
++            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]}
++        });
++        let t = super::Tokenizer::from_hf_json_text(&j.to_string()).unwrap();
++        let p1 = "<|message_user|>ab<|end_message|>";
++        let p2 = "<|message_user|>ab<|end_message|><|message_user_long|>aba<|end_message|>";
++        let ids1 = t.encode(p1);
++        assert_eq!(ids1, vec![11, 2, 10]);
++        assert_eq!(t.encode(p2), vec![11, 2, 10, 12, 2, 0, 10]);
++        assert_eq!(t.encode_extending(p2, Some((p1, &ids1))), t.encode(p2));
+     }
+ 
+     #[test]
+diff --git a/glue/serve/src/serve.rs b/glue/serve/src/serve.rs
+index f24760eb267611dfcee6c4b13d32af0f387e77d8..c56704f178ec13bef2477f8cc49ce5a498369583 100644
+--- a/glue/serve/src/serve.rs
++++ b/glue/serve/src/serve.rs
+@@ -94,13 +94,19 @@ pub struct Server {
+     parallel: usize,
+     /// the tokens a request without max_tokens may make (None: to the end of the context)
+     default_max: Option<usize>,
+-    /// a thinking request's tokens of thought at most (NS_THINK_BUDGET): then `</think>` is its next token, forced, and it
+-    /// answers - a low-bit model can deliberate without end (XQ: 16,000 words of thought on a drawing, no answer)
++    /// a thinking request's tokens of thought at most (NS_THINK_BUDGET): then `</think>` (or `<|end_message|>` on Inkling)
++    /// is its next token, forced, and it answers
+     think_budget: Option<usize>,
+     /// `</think>` when the vocabulary has it as one token (the budget needs it)
+     think_end: Option<u32>,
++    /// Inkling 2's `<|content_thinking|>`, `<|end_message|>`, and `[<|content_text|>, <|content_invoke_tool_json|>]`
++    ink_think_start: Option<u32>,
++    ink_think_end: Option<u32>,
++    ink_body_marks: [Option<u32>; 2],
+     /// the prompt cache (the engine thread's while it reads a prompt; status calls only try)
+     cache: Mutex<PromptCache>,
++    /// last encoded plain-text prompt `(text, ids)` for O(delta) prefix tokenization across multi-turn chats
++    tok_cache: Mutex<Option<(String, Vec<u32>)>>,
+     /// each session's tokens held, for status
+     live_lens: Mutex<Vec<usize>>,
+     started: Instant,
+@@ -231,6 +237,54 @@ pub(crate) fn cors_headers(origin: Option<&str>, allowed: &[String]) -> String {
+     }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum ThinkCap {
++    /// `<think>...</think>` opened in the prompt: counts thought tokens until `end` (`</think>`)
++    Open { left: usize, end: u32 },
++    /// Inkling 2's `<|message_model|><|content_thinking|>...<|end_message|>`: waits for `start`, then counts thought
++    /// tokens until `end` (or disarms if the model opens text/tool directly via `body`)
++    Ink { left: usize, inside: bool, start: u32, end: u32, body: [Option<u32>; 2] },
++}
++
++fn step_think_cap(cap: &mut Option<ThinkCap>, y: u32) -> Option<u32> {
++    match cap {
++        Some(ThinkCap::Open { left, end }) => {
++            if y == *end {
++                *cap = None;
++                None
++            } else if *left <= 1 {
++                let f = *end;
++                *cap = None;
++                Some(f)
++            } else {
++                *left -= 1;
++                None
++            }
++        }
++        Some(ThinkCap::Ink { left, inside, start, end, body }) => {
++            if !*inside {
++                if y == *start {
++                    *inside = true;
++                } else if y == *end || body.contains(&Some(y)) {
++                    *cap = None;
++                }
++                None
++            } else if y == *end {
++                *cap = None;
++                None
++            } else if *left <= 1 {
++                let f = *end;
++                *cap = None;
++                Some(f)
++            } else {
++                *left -= 1;
++                None
++            }
++        }
++        None => None,
++    }
++}
++
+ /// A request for the engine: its prompt's tokens, how to sample, where its tokens go
+ struct Job {
+     id: u64,
+@@ -246,8 +300,8 @@ struct Job {
+     tx: mpsc::Sender<Ev>,
+     /// the client went away: end it
+     cancel: Arc<AtomicBool>,
+-    /// its thinking's budget in tokens (the prompt opens its thinking and NS_THINK_BUDGET is set)
+-    think: Option<usize>,
++    /// its thinking's budget state (when `think_budget` or `NS_THINK_BUDGET` is active)
++    think: Option<ThinkCap>,
+ }
+ 
+ /// What the engine tells a request's thread
+@@ -307,7 +361,7 @@ struct Active {
+     /// its prompt still being read (a group of chunks a round while others decode)
+     reading: Option<Reading>,
+     /// thinking: the tokens of thought it may still make (None: not thinking, or no budget)
+-    think: Option<usize>,
++    think: Option<ThinkCap>,
+     /// the token its next draw must be (`</think>`: the budget spent)
+     force: Option<u32>,
+ }
+@@ -551,11 +605,16 @@ impl Server {
+         let tele = Telemetry::start(&engine.gpu_info().iter().map(|g| g.pci.clone()).collect::<Vec<_>>());
+         let parallel = slot_ctx.len().max(1);
+         let max_ctx = slot_ctx.iter().copied().max().unwrap_or(8192);
+-        let think_end = match tok.encode("</think>").as_slice() {
++        let one_tok = |s: &str| match tok.encode(s).as_slice() {
+             [one] => Some(*one),
+             _ => None,
+         };
+-        let think_budget = std::env::var("NS_THINK_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0 && think_end.is_some());
++        let think_end = one_tok("</think>");
++        let ink_think_start = one_tok("<|content_thinking|>");
++        let ink_think_end = one_tok("<|end_message|>");
++        let ink_body_marks = [one_tok("<|content_text|>"), one_tok("<|content_invoke_tool_json|>")];
++        let can_cap_think = think_end.is_some() || (ink_think_start.is_some() && ink_think_end.is_some());
++        let think_budget = std::env::var("NS_THINK_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0 && can_cap_think);
+         let api_key = std::env::var_os("NS_API_KEY_FILE").map(|path| {
+             let secret = std::fs::read_to_string(path).map_err(|_| String::from("cannot read the API key file"))?;
+             let secret = secret.trim();
+@@ -563,7 +622,9 @@ impl Server {
+             Ok(secret.to_owned())
+         }).transpose()?;
+         Ok(Server { api_key, engine, tok, chat, name, max_ctx, slot_ctx, default_effort, queue: Mutex::new(VecDeque::new()), wake: std::sync::Condvar::new(),
+-                    inflight: AtomicU64::new(0), parallel, default_max, think_budget, think_end, cache: Mutex::new(cache),
++                    inflight: AtomicU64::new(0), parallel, default_max, think_budget, think_end, ink_think_start, ink_think_end, ink_body_marks,
++                    cache: Mutex::new(cache),
++                    tok_cache: Mutex::new(None),
+                     live_lens: Mutex::new(vec![0; parallel]), started: Instant::now(), loaded_at: crate::idle::wall(), last_end: Mutex::new(None), running: Mutex::new(Default::default()),
+                     done: Mutex::new(VecDeque::new()), next_id: AtomicU64::new(1), keep, tele, cors })
+     }
+@@ -579,7 +640,11 @@ impl Server {
+         let at = turn_starts(ids, &user_turn_marks(&self.tok));
+         v.extend(at.first().copied());
+         v.extend(at.last().copied());
+-        v.extend(turn_starts(ids, &assistant_turn_marks(&self.tok)).last().copied());
++        if let Some(&a_last) = turn_starts(ids, &assistant_turn_marks(&self.tok)).last() {
++            if ids.len().saturating_sub(a_last) <= 16 {
++                v.push(a_last);
++            }
++        }
+         v.push(ids.len());
+         v.retain(|p| *p >= MIN_CHECKPOINT);
+         v.sort();
+@@ -643,6 +708,7 @@ impl Server {
+             match l.accept() {
+                 Ok((c, _)) => {
+                     let _ = c.set_nonblocking(false);
++                    let _ = c.set_nodelay(true);
+                     let me = self.clone();
+                     std::thread::spawn(move || me.handle(Conn::Tcp(c)));
+                     idle = false;
+@@ -1014,9 +1080,14 @@ impl Server {
+                         a.drafted += dr;
+                     }
+                     let sl = &mut slots[a.slot];
+-                    let fed = sl.sess.pos().saturating_sub(a.job.ids.len()).min(a.committed.len());
+-                    sl.live = a.job.ids.clone();
+-                    sl.live.extend_from_slice(&a.committed[..fed]);
++                    let max_pos = a.job.ids.len() + a.committed.len();
++                    if sl.sess.pos() <= max_pos {
++                        let fed = sl.sess.pos().saturating_sub(a.job.ids.len()).min(a.committed.len());
++                        sl.live = a.job.ids.clone();
++                        sl.live.extend_from_slice(&a.committed[..fed]);
++                    } else {
++                        sl.live.clear();
++                    }
+                     let _ = a.job.tx.send(Ev::End { finish, accepted: a.accepted, drafted: a.drafted });
+                     self.inflight.fetch_sub(1, Ordering::SeqCst);
+                 } else {
+@@ -1103,20 +1174,15 @@ impl Server {
+ 
+     /// A committed token of `a`'s: to its request (or the end, at a stop token or its limit)
+     fn commit(&self, a: &mut Active, y: u32, lp: Option<Value>) {
+-        a.committed.push(y);
+         if a.finish.is_some() {
+             return;
+         }
+-        // the thinking's budget: counted until `</think>`; spent, the next draw is `</think>`
+-        if let Some(left) = a.think {
+-            if Some(y) == self.think_end {
+-                a.think = None;
+-            } else if left <= 1 {
+-                a.think = None;
+-                a.force = self.think_end;
+-            } else {
+-                a.think = Some(left - 1);
+-            }
++        a.committed.push(y);
++        if a.force == Some(y) {
++            a.force = None;
++        }
++        if let Some(f) = step_think_cap(&mut a.think, y) {
++            a.force = Some(f);
+         }
+         if self.tok.stop.contains(&y) {
+             a.finish = Some("stop");
+@@ -1130,6 +1196,18 @@ impl Server {
+         }
+     }
+ 
++    /// Trims any accepted draft rows that ran past `a`'s finish token in the decode step just taken.
++    fn trim_session(&self, sess: &mut Session, pos_before: usize, max_pos: usize) {
++        let pos = sess.pos();
++        if pos > max_pos {
++            let step_rows = pos.saturating_sub(pos_before);
++            let excess = pos - max_pos;
++            if excess <= step_rows {
++                let _ = self.engine.rollback(sess, step_rows - excess);
++            }
++        }
++    }
++
+     /// One request active: a step of its own, with the draft block (one token, or two with a draft accepted)
+     fn step_alone(&self, slots: &mut [Slot], active: &mut [Active], rng: &mut Rng, none: nextsycl_llm::Tap) -> Result<(), String> {
+         let Some(a) = active.iter_mut().find(|a| a.finish.is_none()) else { return Ok(()) };
+@@ -1148,11 +1226,13 @@ impl Server {
+         let (temp, top_p, k) = (a.job.temp, a.job.top_p, a.job.logprobs);
+         let mut lps: VecDeque<Value> = VecDeque::new();
+         let mut draw = ServeSampler { temp, top_p, seed: a.job.seed, rng, tok: &self.tok, k, lps: &mut lps, force: a.force.take() };
++        let pos_before = slots[a.slot].sess.pos();
+         let toks = self.engine.step(&mut slots[a.slot].sess, a.dec.as_mut().unwrap(), &mut draw, &mut *none).map_err(|e| e.0)?;
+         for y in toks {
+             let lp = lps.pop_front();
+             self.commit(a, y, lp);
+         }
++        self.trim_session(&mut slots[a.slot].sess, pos_before, a.job.ids.len() + a.committed.len());
+         Ok(())
+     }
+ 
+@@ -1215,9 +1295,10 @@ impl Server {
+             Rng(rng.0 | 1)
+         }).collect();
+         let mut lps: Vec<VecDeque<Value>> = live.iter().map(|_| VecDeque::new()).collect();
+-        let toks = {
++        let (pos_before, toks) = {
+             let mut sel: Vec<&mut Active> = active.iter_mut().filter(|a| a.finish.is_none()).collect();
+             let want: Vec<usize> = sel.iter().map(|a| a.slot).collect();
++            let pos_before: Vec<usize> = want.iter().map(|&si| slots[si].sess.pos()).collect();
+             let mut sess: Vec<&mut Session> = Vec::with_capacity(want.len());
+             for (si, s) in slots.iter_mut().enumerate() {
+                 if want.contains(&si) {
+@@ -1229,13 +1310,16 @@ impl Server {
+                 temp: a.job.temp, top_p: a.job.top_p, seed: a.job.seed, rng: r, tok: &self.tok, k: a.job.logprobs, lps: l, force: a.force.take() }).collect();
+             let mut smps: Vec<&mut dyn nextsycl_llm::Sampler> = draws.iter_mut().map(|d| d as &mut dyn nextsycl_llm::Sampler).collect();
+             let mut decs: Vec<&mut nextsycl_llm::Decoder> = sel.iter_mut().map(|a| a.dec.as_mut().unwrap()).collect();
+-            self.engine.step_many(&mut sess, &mut decs, &mut smps, &mut *none).map_err(|e| e.0)?
++            (pos_before, self.engine.step_many(&mut sess, &mut decs, &mut smps, &mut *none).map_err(|e| e.0)?)
+         };
+-        for ((&i, ys), mut lq) in live.iter().zip(toks).zip(lps) {
++        for (((&i, ys), mut lq), &pb) in live.iter().zip(toks).zip(lps).zip(&pos_before) {
+             for y in ys {
+                 let lp = lq.pop_front();
+                 self.commit(&mut active[i], y, lp);
+             }
++            let slot = active[i].slot;
++            let max_pos = active[i].job.ids.len() + active[i].committed.len();
++            self.trim_session(&mut slots[slot].sess, pb, max_pos);
+         }
+         Ok(())
+     }
+@@ -1302,9 +1386,15 @@ impl Server {
+         let channels = text.ends_with("<|start|>assistant");
+         // Inkling 2's messages: the model opens its own turn, its thinking and answer each a message of its own kind
+         let ink = text.ends_with("<|end_message|>") && text.contains("<|message_system|><|content_text|>Thinking effort level: ");
+-        let mut ids = self.tok.encode(&text);
+-        // each picture's marker token (in the messages' order) replaced by the picture's span
+         let images: Vec<&Vec<u8>> = ask.messages.iter().flat_map(|m| m.images.iter()).collect();
++        let mut ids = if images.is_empty() {
++            let prev = self.tok_cache.lock().unwrap().clone();
++            let encoded = self.tok.encode_extending(&text, prev.as_ref().map(|(t, v)| (t.as_str(), v.as_slice())));
++            *self.tok_cache.lock().unwrap() = Some((text.clone(), encoded.clone()));
++            encoded
++        } else {
++            self.tok.encode(&text)
++        };
+         if !images.is_empty() {
+             let mk = self.engine.image_marker().ok_or("this model reads no images")?;
+             let mid = match self.tok.encode(mk).as_slice() {
+@@ -1358,11 +1448,28 @@ impl Server {
+         let energy = || -> Option<f64> { Some(self.tele.joules()? - j0?) };
+         let (tx, rx) = mpsc::channel();
+         let cancel = Arc::new(AtomicBool::new(false));
++        let req_budget = match ask.think {
++            Some(0) => None,
++            Some(n) => Some(n),
++            None => self.think_budget,
++        };
++        let think = req_budget.and_then(|left| {
++            if opens_thinking {
++                self.think_end.map(|end| ThinkCap::Open { left, end })
++            } else if ink {
++                match (self.ink_think_start, self.ink_think_end) {
++                    (Some(start), Some(end)) => Some(ThinkCap::Ink { left, inside: false, start, end, body: self.ink_body_marks }),
++                    _ => None,
++                }
++            } else {
++                None
++            }
++        });
+         self.inflight.fetch_add(1, Ordering::SeqCst);
+         self.queue.lock().unwrap().push_back(Job { id: rid, ids: ids.clone(), max, temp, top_p, logprobs: ask.logprobs, chain: ask.chain,
+                                                      seed: ask.seed.unwrap_or_else(|| fresh_seed(rid)), tx,
+                                                    cancel: cancel.clone(),
+-                                                   think: ask.think.filter(|n| *n > 0 && self.think_end.is_some()).or(self.think_budget).filter(|_| opens_thinking) });
++                                                   think });
+         self.wake.notify_one();
+         // its prompt read
+         let (from, source, prefill, saved) = match rx.recv() {
+@@ -1610,9 +1717,37 @@ mod tests {
+         assert_eq!(pick_slot(&free3, &ids, usize::MAX), Some(1));
+     }
+     use super::cors_headers;
+-    use super::{calls_of, close_thinking, content_of, py_json, safe_end, typed_args};
++    use super::{calls_of, close_thinking, content_of, py_json, safe_end, step_think_cap, typed_args, ThinkCap};
+     use serde_json::json;
+ 
++    #[test]
++    fn inkling_think_budget_counts_inside_thinking_and_spares_direct_tool_calls() {
++        let mk = |left| Some(ThinkCap::Ink { left, inside: false, start: 101, end: 102, body: [Some(103), Some(104)] });
++        // 1) `<|message_model|>` (100), `<|content_thinking|>` (101), 3 thought tokens -> forces `<|end_message|>` (102)
++        let mut cap = mk(3);
++        assert_eq!(step_think_cap(&mut cap, 100), None);
++        assert_eq!(step_think_cap(&mut cap, 101), None);
++        assert_eq!(step_think_cap(&mut cap, 10), None);
++        assert_eq!(step_think_cap(&mut cap, 11), None);
++        assert_eq!(step_think_cap(&mut cap, 12), Some(102));
++        assert_eq!(cap, None);
++
++        // 2) Natural `<|end_message|>` within budget disarms cleanly without forcing
++        let mut cap2 = mk(5);
++        assert_eq!(step_think_cap(&mut cap2, 100), None);
++        assert_eq!(step_think_cap(&mut cap2, 101), None);
++        assert_eq!(step_think_cap(&mut cap2, 10), None);
++        assert_eq!(step_think_cap(&mut cap2, 102), None);
++        assert_eq!(cap2, None);
++
++        // 3) Direct tool call (`<|message_model|>` -> tool name -> `<|content_invoke_tool_json|>` = 104) disarms cleanly
++        let mut cap3 = mk(2);
++        assert_eq!(step_think_cap(&mut cap3, 100), None);
++        assert_eq!(step_think_cap(&mut cap3, 55), None);
++        assert_eq!(step_think_cap(&mut cap3, 104), None);
++        assert_eq!(cap3, None);
++    }
++
+     #[test]
+     fn a_closed_thinking_is_qwens_non_thinking_form() {
+         assert_eq!(close_thinking("<|im_start|>assistant\n<think>\n".into()), "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+diff --git a/llm/inkling2/src/engine.rs b/llm/inkling2/src/engine.rs
+index 1b43deb95a4dcc5b47dcba4e591f3a96c6c9363a..820bf20e310f4e551589e4c6be6dff1b9bb88dee 100644
+--- a/llm/inkling2/src/engine.rs
++++ b/llm/inkling2/src/engine.rs
+@@ -2625,10 +2625,18 @@ impl<'g> Inkling2<'g> {
+     }
+ 
+     pub fn save(&self, s: &Session) -> Result<Checkpoint> {
++        struct SyncOnDrop<'a>(&'a Arc<Gpu>);
++        impl Drop for SyncOnDrop<'_> {
++            fn drop(&mut self) {
++                let _ = self.0.sync();
++            }
++        }
+         let g = &self.g;
+         let row = g.head * 2;
+         let previous = s.anchor.borrow().as_ref().and_then(|(p, w)| if *p <= s.pos { w.upgrade() } else { None });
+         let mut bufs = Vec::new();
++        // Declared after `bufs` so if an error unwinds early, `_sync` drops BEFORE `bufs` frees any destination buffer.
++        let _sync = SyncOnDrop(&self.gpu);
+         for (sl, st) in s.slots.iter().enumerate() {
+             let win = g.win(sl);
+             let from = Self::kept(win, s.pos);
+@@ -2647,13 +2655,19 @@ impl<'g> Inkling2<'g> {
+                 }
+             }
+             let mut cb = vec![0u8; st.conv.len];
+-            st.conv.read(0, &mut cb)?;
++            // SAFETY: `cb` is pushed into `bufs` and kept alive until `self.gpu.sync()` below (or `_sync` on unwind).
++            if let Err(err) = unsafe { st.conv.read_queued(0, &mut cb) } {
++                let _ = self.gpu.sync();
++                return Err(err);
++            }
+             bufs.push(BufferImage::Bytes(cb));
+         }
+         if let Some(ds) = &s.ds {
+             let old = previous.as_ref().and_then(|v| v.get(bufs.len()..));
+             bufs.extend(self.ds_save(ds, s.pos, s.last_rows, old)?);
+         }
++        std::mem::forget(_sync);
++        self.gpu.sync()?;
+         let bytes = bufs.iter().map(BufferImage::held).sum();
+         let bufs = Arc::new(bufs);
+         s.anchor.replace(Some((s.pos, Arc::downgrade(&bufs))));
+@@ -2662,12 +2676,18 @@ impl<'g> Inkling2<'g> {
+     }
+ 
+     pub fn restore(&self, s: &mut Session, ck: &Checkpoint) -> Result<()> {
++        struct SyncOnDrop<'a>(&'a Arc<Gpu>);
++        impl Drop for SyncOnDrop<'_> {
++            fn drop(&mut self) {
++                let _ = self.0.sync();
++            }
++        }
+         let g = &self.g;
+         let row = g.head * 2;
+         if ck.pos > s.max_ctx {
+             return Err(e(format!("a checkpoint of {} tokens into a session of {}", ck.pos, s.max_ctx)));
+         }
+-        let ds_bufs = self.ds.as_ref().map_or(0, |d| d.save_bufs());
++        let ds_bufs = self.ds.as_ref().map_or(0, |d| d.save_bufs(self.ds_full_i8()));
+         let q8_extra = if self.kv_q8 { 2 * (0..s.slots.len()).filter(|&sl| g.win(sl) == 0).count() } else { 0 };
+         if ck.bufs.len() != 3 * s.slots.len() + q8_extra + if s.ds.is_some() { ds_bufs } else { 0 } {
+             return Err(e("a checkpoint of another shape"));
+@@ -2676,6 +2696,7 @@ impl<'g> Inkling2<'g> {
+         // this session. Windowed rings can wrap while generating the reply.
+         let weak = Arc::downgrade(&ck.bufs);
+         let resident = s.anchor.take().is_some_and(|(pos, w)| pos == ck.pos && pos <= s.pos && w.ptr_eq(&weak));
++        let _sync = SyncOnDrop(&self.gpu);
+         let mut it = ck.bufs.iter();
+         for (sl, st) in s.slots.iter().enumerate() {
+             let win = g.win(sl);
+@@ -2699,11 +2720,14 @@ impl<'g> Inkling2<'g> {
+             if cb.len() != st.conv.len {
+                 return Err(e("a checkpoint of another shape"));
+             }
+-            st.conv.write(0, cb)?;
++            // SAFETY: `cb` borrows from `ck.bufs`, which outlives `restore` and `_sync`.
++            unsafe { st.conv.write_queued(0, cb)? };
+         }
+         if let Some(ds) = s.ds.as_mut() {
+             self.ds_restore(ds, ck.pos, it.as_slice(), resident.then_some(s.dirty_end.get()))?;
+         }
++        std::mem::forget(_sync);
++        self.gpu.sync()?;
+         s.anchor.replace(Some((ck.pos, weak)));
+         s.dirty_end.set(ck.pos);
+         s.pos = ck.pos;
+diff --git a/llm/inkling2/src/engine/checkpoint.rs b/llm/inkling2/src/engine/checkpoint.rs
+index 68eacdbe1a48fa7936126af8c9a40c5fb5285aae..7905fa0fc0f078f0f9439e3d6dfeb5f28e7927a8 100644
+--- a/llm/inkling2/src/engine/checkpoint.rs
++++ b/llm/inkling2/src/engine/checkpoint.rs
+@@ -127,7 +127,12 @@ pub(super) fn save_ring(
+                 let slot = p % cap;
+                 let count = (end - p).min(cap - slot);
+                 let off = (h * n + p - start) * row;
+-                buf.read((h * cap + slot) * row, &mut data[off..off + count * row])?;
++                // SAFETY: `data` is moved into `Arc` in `bands` and kept alive by the caller (`Inkling2::save`'s
++                // `bufs` + `SyncOnDrop`) until `self.gpu.sync()` completes; on error we sync before `data` drops.
++                if let Err(err) = unsafe { buf.read_queued((h * cap + slot) * row, &mut data[off..off + count * row]) } {
++                    let _ = buf.gpu().sync();
++                    return Err(err);
++                }
+                 p += count;
+             }
+         }
+@@ -172,7 +177,8 @@ pub(super) fn restore_ring(
+                 while !data.is_empty() {
+                     let slot = p % cap;
+                     let n = (data.len() / row).min(cap - slot);
+-                    buf.write((h * cap + slot) * row, &data[..n * row])?;
++                    // SAFETY: `b` borrows from `ck.bufs`, which outlives `Inkling2::restore` and its `SyncOnDrop`.
++                    unsafe { buf.write_queued((h * cap + slot) * row, &data[..n * row])? };
+                     data = &data[n * row..];
+                     p += n;
+                 }
+@@ -224,4 +230,57 @@ mod tests {
+         loaded.write_to(&mut again).unwrap();
+         assert_eq!(file, again);
+     }
++
++    #[test]
++    fn i8_and_scale_ring_images_share_bands_and_roundtrip() {
++        let q_b0 = Band {
++            from: 0,
++            end: 4,
++            data: Arc::new((0..2 * 4 * 8).map(|i| i as u8).collect()),
++        };
++        let q_b1 = Band {
++            from: 4,
++            end: 6,
++            data: Arc::new((0..2 * 2 * 8).map(|i| (100 + i) as u8).collect()),
++        };
++        let s_b0 = Band {
++            from: 0,
++            end: 4,
++            data: Arc::new((0..2 * 4 * 4).map(|i| (20 + i) as u8).collect()),
++        };
++        let s_b1 = Band {
++            from: 4,
++            end: 6,
++            data: Arc::new((0..2 * 2 * 4).map(|i| (160 + i) as u8).collect()),
++        };
++        let q_img = BufferImage::Ring(RingImage {
++            heads: 2,
++            row: 8,
++            from: 0,
++            end: 6,
++            bands: vec![q_b0.clone(), q_b1],
++        });
++        let s_img = BufferImage::Ring(RingImage {
++            heads: 2,
++            row: 4,
++            from: 0,
++            end: 6,
++            bands: vec![s_b0.clone(), s_b1],
++        });
++        let mut shared = Vec::new();
++        q_img.visit_shared(&mut |ptr, len| shared.push((ptr, len)));
++        assert_eq!(shared[0], (Arc::as_ptr(&q_b0.data) as usize, 64));
++        let ck = Checkpoint {
++            pos: 6,
++            bytes: q_img.held() + s_img.held(),
++            bufs: Arc::new(vec![q_img, s_img]),
++        };
++        let mut disk = Vec::new();
++        ck.write_to(&mut disk).unwrap();
++        let loaded = Checkpoint::read_from(&mut disk.as_slice()).unwrap();
++        assert_eq!(loaded.pos, 6);
++        assert_eq!(loaded.bufs.len(), 2);
++        assert_eq!(loaded.bufs[0].len(), 2 * 6 * 8);
++        assert_eq!(loaded.bufs[1].len(), 2 * 6 * 4);
++    }
+ }
+diff --git a/llm/inkling2/src/engine/dspark.rs b/llm/inkling2/src/engine/dspark.rs
+index ceb6e0384a19937b73b4849a2f5c52aa77fb5350..e7e83ce61d8cc2a183981ad595be708d3107b195 100644
+--- a/llm/inkling2/src/engine/dspark.rs
++++ b/llm/inkling2/src/engine/dspark.rs
+@@ -493,12 +493,21 @@ pub fn load(d: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, k: &ffi::Api, s: &'static ff
+ }
+ 
+ impl DSpark {
+-    /// The buffers a checkpoint keeps for the drafter: each layer's keys and values, then f_rnn
+-    pub fn save_bufs(&self) -> usize {
+-        2 * self.layers.len() + 1
++    /// The buffers a checkpoint keeps for the drafter: each layer's keys and values (plus scale rings on INT8 full
++    /// layers), then f_rnn
++    pub fn save_bufs(&self, use_i8: bool) -> usize {
++        let i8_extra = if use_i8 { 2 * self.layers.iter().filter(|dl| dl.win == 0).count() } else { 0 };
++        2 * self.layers.len() + i8_extra + 1
+     }
+ }
+ 
++fn ds_i8_ring_layout(heads_kv: usize, cp: usize, head: usize) -> (usize, usize, usize) {
++    let q_bytes = (heads_kv * cp * head).next_multiple_of(256);
++    let sc_stride = cp + 16;
++    let s_bytes = heads_kv * sc_stride * 4;
++    (q_bytes, sc_stride, s_bytes)
++}
++
+ impl Inkling2<'_> {
+     pub(super) fn ds_full_i8(&self) -> bool {
+         self.silo.is_some_and(|sl| {
+@@ -633,20 +642,14 @@ impl Inkling2<'_> {
+         let mut bufs = Vec::new();
+         for (dl, (kc, vc, cp)) in d.layers.iter().zip(&st.caches) {
+             if dl.win == 0 && use_i8 {
+-                let qoff = (d.heads_kv * *cp * self.g.head).next_multiple_of(256);
+-                let n = pos.min(*cp);
++                let (qb, sc_str, sb) = ds_i8_ring_layout(d.heads_kv, *cp, self.g.head);
++                let from = Self::kept(dl.win, pos);
++                let end = pos.min(*cp);
+                 for c in [kc, vc] {
+-                    let mut out = vec![0u8; d.heads_kv * n * (self.g.head + 4)];
+-                    let mut at = 0;
+-                    for h in 0..d.heads_kv {
+-                        if n > 0 {
+-                            c.read(h * *cp * self.g.head, &mut out[at..at + n * self.g.head])?;
+-                            at += n * self.g.head;
+-                            c.read(qoff + h * (*cp + 16) * 4, &mut out[at..at + n * 4])?;
+-                            at += n * 4;
+-                        }
+-                    }
+-                    bufs.push(BufferImage::Bytes(out));
++                    let old_q = previous.and_then(|v| v.get(bufs.len()));
++                    bufs.push(save_ring(&c.view(0, qb)?, *cp, d.heads_kv, self.g.head, from, end, old_q)?);
++                    let old_s = previous.and_then(|v| v.get(bufs.len()));
++                    bufs.push(save_ring(&c.view(qb, sb)?, sc_str, d.heads_kv, 4, from, end, old_s)?);
+                 }
+             } else {
+                 let from = Self::kept(dl.win, pos);
+@@ -659,7 +662,11 @@ impl Inkling2<'_> {
+         let c = self.g.n_embd;
+         let r = if st.frnn_all { last_rows.saturating_sub(1) } else { 0 };
+         let mut fb = vec![0u8; c * 4];
+-        st.frnn.read(r * c * 4, &mut fb)?;
++        // SAFETY: `fb` is pushed into `bufs` and kept alive until `Inkling2::save` syncs the GPU; on error sync first.
++        if let Err(err) = unsafe { st.frnn.read_queued(r * c * 4, &mut fb) } {
++            let _ = self.gpu.sync();
++            return Err(err);
++        }
+         bufs.push(BufferImage::Bytes(fb));
+         Ok(bufs)
+     }
+@@ -671,22 +678,15 @@ impl Inkling2<'_> {
+         let mut it = bufs.iter();
+         for (dl, (kc, vc, cp)) in d.layers.iter().zip(&st.caches) {
+             if dl.win == 0 && use_i8 {
+-                let qoff = (d.heads_kv * *cp * self.g.head).next_multiple_of(256);
+-                let n = pos.min(*cp);
++                let (qb, sc_str, sb) = ds_i8_ring_layout(d.heads_kv, *cp, self.g.head);
++                let from = Self::kept(dl.win, pos);
++                let end = pos.min(*cp);
++                let res_end = dirty_end.map_or(end, |high| high.saturating_sub(*cp).clamp(from, end));
+                 for c in [kc, vc] {
+-                    let b = it.next().ok_or_else(|| e("a short checkpoint"))?.bytes()?;
+-                    if b.len() != d.heads_kv * n * (self.g.head + 4) {
+-                        return Err(e("a checkpoint of another shape"));
+-                    }
+-                    let mut at = 0;
+-                    for h in 0..d.heads_kv {
+-                        if n > 0 {
+-                            c.write(h * *cp * self.g.head, &b[at..at + n * self.g.head])?;
+-                            at += n * self.g.head;
+-                            c.write(qoff + h * (*cp + 16) * 4, &b[at..at + n * 4])?;
+-                            at += n * 4;
+-                        }
+-                    }
++                    let bq = it.next().ok_or_else(|| e("a short checkpoint"))?;
++                    restore_ring(&c.view(0, qb)?, *cp, d.heads_kv, self.g.head, from, end, bq, res_end)?;
++                    let bs = it.next().ok_or_else(|| e("a short checkpoint"))?;
++                    restore_ring(&c.view(qb, sb)?, sc_str, d.heads_kv, 4, from, end, bs, res_end)?;
+                 }
+             } else {
+                 let from = Self::kept(dl.win, pos);
+@@ -700,7 +700,8 @@ impl Inkling2<'_> {
+         if fb.len() != self.g.n_embd * 4 {
+             return Err(e("a checkpoint of another shape"));
+         }
+-        st.frnn.write(0, fb)?;
++        // SAFETY: `fb` borrows from `ck.bufs`, which outlives `Inkling2::restore` and its `SyncOnDrop`.
++        unsafe { st.frnn.write_queued(0, fb)? };
+         st.frnn_all = false;
+         Ok(())
+     }
+@@ -714,8 +715,7 @@ impl Inkling2<'_> {
+         let caches = d.layers.iter().map(|dl| {
+             let cp = cap(dl.win, max_ctx, self.chunk, d.block);
+             if dl.win == 0 && use_i8 {
+-                let q_bytes = (d.heads_kv * cp * g.head).next_multiple_of(256);
+-                let s_bytes = d.heads_kv * (cp + 16) * 4;
++                let (q_bytes, _, s_bytes) = ds_i8_ring_layout(d.heads_kv, cp, g.head);
+                 let kc = DevBuf::new(&self.gpu, q_bytes + s_bytes)?;
+                 let vc = DevBuf::new(&self.gpu, q_bytes + s_bytes)?;
+                 kc.view(q_bytes, s_bytes)?.fill(0)?;
+diff --git a/llm/inkling2/src/lib.rs b/llm/inkling2/src/lib.rs
+index 2b3c2ce6d29313b379c977609219310b6c9027a4..1db4dd12542318a7eea68e62673fc1214e9ba954 100644
+--- a/llm/inkling2/src/lib.rs
++++ b/llm/inkling2/src/lib.rs
+@@ -118,9 +118,9 @@ impl Engine for engine::Inkling2<'_> {
+     fn cache_fingerprint(&self) -> String {
+         let chunk = self.prefill_chunk();
+         let kv = if self.kv_q8() { "q8-kv" } else { "f16-kv" };
+-        let draft = if self.has_draft() { " dspark" } else { "" };
++        let draft = if self.has_draft() { " dspark-v2" } else { "" };
+         let grouping = if chunk > engine::PROMPT_GEMM_ROWS { " gemm2048-v1" } else { "" };
+-        format!("inkling2 {kv} conv-state nsink-1 chunk={chunk}{draft}{grouping}")
++        format!("inkling2 {kv} conv-state nsink-2 chunk={chunk}{draft}{grouping}")
+     }
+     fn session(&self, max_ctx: usize) -> Result<Session> {
+         Ok(Session::new(engine::Inkling2::session(self, max_ctx)?))

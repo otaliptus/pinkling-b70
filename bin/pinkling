@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# pinkling: Turnkey CLI for running @earendil-works/pi-coding-agent against
+# Inkling-2-Mini (pi-adapted + DSpark + NextSYCL 0064) on an Intel Arc Pro B70.
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+port=${PORT:-18081}
+base_url=${PINKLING_BASE_URL:-"http://127.0.0.1:$port/v1"}
+ctx=${CTX:-262144}
+max_out=${MAX_OUTPUT:-65536}
+effort=${EFFORT:-high}
+agent_dir=${PI_CODING_AGENT_DIR:-"$HOME/.pinkling/agent"}
+
+usage() {
+    cat <<'EOF'
+Usage:
+  pinkling [pi flags/prompt...]     Launch `pi` wired to local B70 Inkling (auto-configures profile & extension)
+  pinkling serve [--detach]         Start the B70 NextSYCL + DSpark server (KV=q8, CTX=262144, EFFORT=high)
+  pinkling stop                     Stop the running pinkling-b70 container
+  pinkling status                   Query server /health and /status (live KV tokens & prompt cache)
+  pinkling install-user             Install pinkling provider, compaction settings & extension into ~/.pi/agent
+  pinkling bench [bench args...]    Run the multi-turn B70 TTFT / KV-hit / decode benchmark
+
+Environment:
+  API_KEY_FILE / PINKLING_API_KEY   Bearer token file or raw token for the local server
+  RUNTIME, TARGET, DRAFT            Paths used by `pinkling serve` (see `scripts/serve-b70.sh --help`)
+  PORT (18081), CTX (262144), KV (q8|f16), EFFORT (low|medium|high|max), PINKLING_BUDGET_SECS
+EOF
+}
+
+resolve_key() {
+    if [[ -n ${PINKLING_API_KEY:-} ]]; then
+        return 0
+    fi
+    if [[ -n ${API_KEY_FILE:-} && -s ${API_KEY_FILE} ]]; then
+        PINKLING_API_KEY=$(tr -d '\r\n' <"$API_KEY_FILE")
+        export PINKLING_API_KEY
+        return 0
+    fi
+    echo "pinkling: set API_KEY_FILE=/path/to/inference.key or PINKLING_API_KEY=..." >&2
+    exit 1
+}
+
+write_profile() {
+    local dst=$1
+    mkdir -p "$dst/extensions"
+    cp -f "$repo_root/extensions/pinkling-ext.js" "$dst/extensions/pinkling-ext.js"
+    cp -f "$repo_root/config/settings.json" "$dst/settings.json"
+    cat >"$dst/models.json" <<JSON
+{
+  "providers": {
+    "pinkling": {
+      "baseUrl": "$base_url",
+      "api": "openai-completions",
+      "apiKey": "\$PINKLING_API_KEY",
+      "models": [
+        {
+          "id": "inkling-2-mini",
+          "name": "Inkling 2 Mini (pi-adapted, B70 NextSYCL + DSpark)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": $ctx,
+          "maxTokens": $max_out,
+          "compat": {
+            "supportsReasoningEffort": true,
+            "supportsDeveloperRole": false,
+            "maxTokensField": "max_tokens"
+          },
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }
+      ]
+    }
+  }
+}
+JSON
+}
+
+case ${1:-} in
+    -h|--help|help)
+        usage
+        exit 0
+        ;;
+    serve)
+        shift
+        if [[ ${1:-} == --detach || ${1:-} == -d ]]; then
+            shift
+            DETACH=1 exec "$repo_root/scripts/serve-b70.sh" "$@"
+        fi
+        exec "$repo_root/scripts/serve-b70.sh" "$@"
+        ;;
+    stop)
+        docker stop "pinkling-b70-$port" 2>/dev/null || docker stop "inkling-unc-native-$port" 2>/dev/null || true
+        exit 0
+        ;;
+    status)
+        resolve_key
+        curl -sf "http://127.0.0.1:$port/health" && echo
+        curl -sf -H "Authorization: Bearer $PINKLING_API_KEY" "http://127.0.0.1:$port/status" && echo
+        exit 0
+        ;;
+    install-user)
+        write_profile "$HOME/.pi/agent"
+        echo "Installed pinkling config and extension into $HOME/.pi/agent"
+        echo "Run with: PINKLING_API_KEY=... pi --model pinkling/inkling-2-mini --thinking $effort"
+        exit 0
+        ;;
+    bench)
+        shift
+        resolve_key
+        exec python3 "$repo_root/bench/pi_speed_bench.py" --url "$base_url" "$@"
+        ;;
+esac
+
+command -v pi >/dev/null 2>&1 || { echo "pinkling: 'pi' (@earendil-works/pi-coding-agent) not found in PATH" >&2; exit 1; }
+resolve_key
+write_profile "$agent_dir"
+export PI_CODING_AGENT_DIR="$agent_dir"
+exec pi --model pinkling/inkling-2-mini --thinking "$effort" "$@"
