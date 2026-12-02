@@ -16,7 +16,7 @@ Optional tuning knobs:
   PORT             Host port (default: 18081)
   BIND_HOST        Host bind IP (default: 127.0.0.1)
   DOCKER_NETWORK   Optional external Docker network to attach the server container to (e.g. pinkling-net for Harbor)
-  KV               Target full-attention KV format: q8 (default, 153-174 tok/s, up to 672K ctx) or f16 (bit-exact)
+  KV               Target full-attention KV format: q8 (default, 146-150 tok/s at 40K-100K, up to 672K ctx) or f16 (bit-exact)
   CTX              Context window in tokens (default: 262144; max 688128 on q8 w/ DSpark, 375808 on f16)
   EFFORT           Server default reasoning effort: low | medium | high | max (default: high = 0.9)
   DRAFTS           DSpark proposals per verify step (default: 6)
