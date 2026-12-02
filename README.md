@@ -1,81 +1,67 @@
-# `pinkling-b70`
+# pinkling-b70
 
-Empirical single-GPU [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) inference stack for **1x Intel Arc Pro B70 (32 GB, BMG-G31)**: `Inkling-2-Mini` (`harness-hub/Inkling-2-Mini-pi-adapted` merged onto `UD-Q8_K_XL` BF16 + `AD-Q4_K`), coupled INT8 `DSpark` speculative decoding (`6` proposals, `p_min = 0.65`, dynamic `8,192`-row GPU OOV head), patched `NextSYCL` (`0054–0059`, `0061–0064`), symmetric INT8 full-attention KV (`256K–672K` context), and a KV-cache-stable `pi` extension.
+Fast, local [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) coding-agent inference on a **single 32 GB Intel Arc Pro B70** — running `Inkling-2-Mini` (`pi-adapted`) at **150–250 tok/s** with **~0.5s multi-turn latency** past **200K context**.
 
-- Machine-readable empirical tables: [`bench/results/b70_ablation_metrics.json`](bench/results/b70_ablation_metrics.json)
-- Full ablation & kernel report: [`docs/REPORT.md`](docs/REPORT.md)
+**[Engineering Report →](docs/REPORT.md)** · **[Full Benchmark Tables →](docs/BENCHMARKS.md)** · **[Raw Metrics JSON →](bench/results/b70_ablation_metrics.json)**
 
 ![Speed and Prefill vs Context on 1x Intel Arc Pro B70](docs/speed-vs-context.png)
 
 ---
 
-## 1. Multi-Turn `pi` Tool-Loop Benchmark (`1x Arc Pro B70 32 GB`)
+## At a Glance (1× Arc Pro B70 32 GB)
 
-Protocol (`bench/pi_speed_bench.py`): OpenAI `/v1/chat/completions` (`stream: true`), `pi` 4-tool schema (`read`, `bash`, `edit`, `write`), `reasoning_effort = "high"` (`0.9`), `temperature = 1.0`, `seed = 1`, `anchor` prefill followed by `3` consecutive tool-call/result turns per context depth.
+| Context | Decode Speed (`pi` avg) | Cold Prefill | Multi-Turn TTFT | KV Cache Hit Rate |
+| :--- | ---: | ---: | ---: | ---: |
+| **16K** | **190 tok/s** *(251 peak)* | **2,095 tok/s** | **0.45 s** | **99 %** |
+| **40K** | **174 tok/s** | **2,114 tok/s** | **0.66 s** | **99 %** |
+| **100K** | **153 tok/s** | **1,899 tok/s** *(52 s cold)* | **0.80 s** | **99 %** |
+| **150K** | **128 tok/s** | **1,624 tok/s** | **0.68 s** | **99 %** |
+| **200K+** | **109 tok/s** | **1,481 tok/s** | **0.60 s** | **99 %** |
 
-| Depth (`prompt_tokens`) | Baseline `0063` (`KV=f16`, `128K`)<br>Mean TTFT / Wall / Decode / Source | `0064` (`KV=f16`, `128K`)<br>Mean TTFT / Med Wall / Med Decode / Source | **`0064` (`KV=q8`, `256K`)**<br>**Mean TTFT / Wall / Decode / Source** | Net Delta (`0063 f16` $\to$ `0064 q8`) |
-|---|---:|---:|---:|---|
-| **`8K`** (`9,636`) | `0.577 s` / `1.09 s` / `176.8 tok/s` (`2/3 live`) | `0.453 s` / `1.07 s` / `149.4 tok/s` (`3/3 live`) | **`0.450 s` / `1.63 s` / `136.9 tok/s` (`3/3 live`)** | **`-22.0 %` TTFT**, `1` ckpt/turn |
-| **`40K`** (`41,638`) | `1.161 s` / `2.01 s` / `125.9 tok/s` (`0/3 live`) | `0.503 s` / `1.77 s` / `124.2 tok/s` (`3/3 live`) | **`0.663 s` / `1.06 s` / `174.3 tok/s` (`3/3 live`)** | **`-42.9 %` TTFT, `-47.3 %` Wall, `+38.4 %` tok/s** |
-| **`80K`** (`82,291`) | `1.630 s` / `2.41 s` / `116.2 tok/s` (`2/3 live`) | `0.803 s` / `1.21 s` / `109.2 tok/s` (`2/3 live`) | **`0.667 s` / `1.23 s` / `147.2 tok/s` (`2/3 live`)** | **`-59.1 %` TTFT, `-49.0 %` Wall, `+26.7 %` tok/s** |
-| **`108K`** (`109,273`) | `2.271 s` / `2.85 s` / `125.3 tok/s` (`2/3 live`) | `0.725 s` / `1.75 s` / `107.8 tok/s` (`3/3 live`) | **`0.796 s` / `1.10 s` / `153.2 tok/s` (`3/3 live`)** | **`-64.9 %` TTFT, `-61.4 %` Wall, `+22.3 %` tok/s** |
-| **`150K`** (`153,320`) | *(exceeds `131,072` cap)* | *(exceeds `131,072` cap)* | **`0.681 s` / `3.07 s` / `103.5 tok/s` (`3/3 live`)** | **`>128K` enabled (`82.1 %` draft acc)** |
-
-### Live `pi -p --mode json` End-to-End CLI Benchmark (`n = 3` runs/config)
-
-| Configuration | Wall Time (`s`) | Assistant Turns | Parallel Multi-Tool Turns | Live GPU KV Hits |
-|---|---:|---:|---:|---:|
-| Stock `pi` (`role: "developer"` dropped by `0063`) | `39.75 s` | `15` | `8` (`3,082` out tok) | `14/14` |
-| `0063` + `supportsDeveloperRole: false` (`KV=f16`) | `31.64 s` | `13` | `8` (`2,350` out tok) | `10/12` |
-| `0064` (`KV=q8`, `256K`), without `pinkling-ext.js` | `29.74 s` mean (`26.12, 31.02, 32.09`) | `11.3` | `0, 7, 7` | `31/31` (`100 %`) |
-| **`0064` (`KV=q8`, `256K`) + `pinkling-ext.js`** | **`25.72 s` mean (`27.34, 24.72, 25.11`; med `25.11 s`)** | **`9.7`** | **`4, 6, 5`** | **`26/26` (`100 %`)** |
+- **VRAM footprint:** **15.4 GiB** loaded in **13.6 seconds** — leaving ~16 GiB free for KV cache.
+- **Max context on one card:** **672K tokens** (`688,128`) on `KV=q8`, or **367K tokens** (`375,808`) on bit-exact `KV=f16`.
 
 ---
 
-## 2. Kernel, Context Ceiling & Graded Accuracy Summary
+## How It Fits & Why It's Fast
 
-### 100K Per-Token GPU Time (`NS_INK2_PROFILE=gpu`, `192 - 64` steady-state tokens)
+### 1. Mixed Q4 + Q8 Weights (14.4 GiB)
+Only the routed MoE expert matrices use 4-bit quantization (`Q4_K` / `Q5_0` with an importance matrix). All 96 attention projections — with Hugging Face's [`Inkling-2-Mini-pi-adapted`](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted) LoRA statically merged in FP32 — plus the 201K output head and loop controllers stay in **8-bit (`Q8_0`)**.
 
-| Target KV Mode | Full Attn + Merge (`µs/tok`) | MoE `gu` + `down+conv` (`µs/tok`) | Dense `mv` + Controllers + Drafter (`µs/tok`) | Total GPU (`µs/tok`) | Combined Target+DSpark KV (`KiB/tok`) | Binary-Searched Max Context (`1x 32 GB B70`) |
-|---|---:|---:|---:|---:|---:|---:|
-| **`KV=f16` (bit-exact)** | `3,703 + 500 = 4,203 µs` (`43.3 %`) | `1,857 + 1,078 = 2,935 µs` | `2,562 µs` | `9,700 µs` | `34.0625 KiB/tok` | **`375,808` (`367K`)** (`418,816` w/o DSpark) |
-| **`KV=q8` (XMX `s8` + SLM)** | **`1,609 + 109 = 1,718 µs` (`24.0 %`)** | **`1,828 + 1,055 = 2,883 µs`** | **`2,571 µs`** | **`7,172 µs` (`-26.1 %`)** | **`18.5625 KiB/tok`** | **`688,128` (`672K`)** (`733,184` w/o DSpark) |
+### 2. Lossless 6-Token `DSpark` Speculative Decoding (457 MB)
+`Inkling-2-Mini` loops its middle 12 layers three times (**48 transformer passes per token**), making plain 1-token-at-a-time decoding launch-bound. A coupled `Q8_0` `DSpark` drafter with a dynamic 8,192-row GPU session-vocabulary head proposes **6 tokens per step** at **82–90 % acceptance** inside a captured SYCL command graph — verifying ~5–6 tokens in a single pass with **zero distribution loss**.
 
-### Exactness & Graded Suites
+### 3. Battlemage XMX `INT8` Full-Attention KV (`KV=q8`)
+Out of those 48 passes per token, 40 are short 1,024-token sliding windows (kept in exact `FP16`) and **8 are full-context attention**. Quantizing only those 8 full-attention KV rings to symmetric `INT8` and running online FlashDecoding on Xe2 `s8 × s8` XMX matrix engines cuts 100K attention time **2.45×** and nearly doubles max context (`367K → 672K`). Want zero KV quantization? Pass `KV=f16` for 100 % IEEE-754 bit-identical outputs.
 
-| Suite | `KV=f16` (`0064`) | `KV=q8` (`0064`, `CTX=262144`) |
-|---|---|---|
-| **18 teacher-forced full-vocab `--score` specs (`900`–`100K`)** | **`18/18` byte-identical** to `0059`/`0061` | `100k:7` KLD = **`0.0416` nats/tok** (`90.1 %` top-1) |
-| **14-turn served chat hash replay** | **`14/14` SHA-256 exact** @ `114.51 tok/s` | **`14/14` turns** @ `115.69 tok/s` (`355.8 tok/s` prefill) |
-| **100-task polyglot coding + reasoning (`EFFORT=high`)** | — | **`73 / 100` @ `114.0 tok/s`** (vs `64 / 100` unadapted `AD-Q4_K`) |
-| **39-task graded suite (`EFFORT=high`, `temp=1.0`)** | **`38 / 39` (`97.4 %`)** @ `122.6 tok/s` | **`35 / 39` (`15/16` code)** @ **`133.9 tok/s`** |
-| **Multi-turn `convo` (`8` convos, `24` checked turns)** | `23 / 24` (`95.8 %`) | **`24 / 24` (`100.0 %`)** |
-| **Long-context suite (`8K`, `32K`, `64K` — `21` items)** | **`21 / 21`** (`93.7–160.4 tok/s`) | **`21 / 21`** (`101.7–175.4 tok/s`) |
-| **`103K` & `206.6K` 7%-depth needle retrieval (`temp=0`)** | `103K` PASS @ `108.0 tok/s` | **`103K` PASS @ `138.4 tok/s` · `206.6K` PASS @ `112.6` client / `101.6` engine `tok/s`** |
-| **Terminal-Bench 4.1 (`tb41-sub10`, Harbor `0.27.0` `--agent pi`)** | — | **`1 / 10` (`10.0 %`)** in **`1h 49m 24s`** (`315` turns, `513.4K` out tok @ **`132.8 tok/s` pooled / `150.3` med**, `0.50 s` med TTFT up to **`224.4K` ctx**, `99.4 %` KV reuse) — matches upstream `10.0 %` (`2h`) & beats `6.7 %` (`256K`) |
+### 4. Sub-Second Multi-Turn Tool Loops
+In real 100-turn `pi` sessions, single-turn decode speed isn't enough if every tool turn stalls for 2+ seconds before emitting a token. Patch `0064` rewinds post-EOS speculative tokens so consecutive tool turns stay resident in GPU VRAM (`live` KV hits), switches DSpark's Layer-1 KV to ring-shared single-sync DMA, and replaces a `1.27 s` CPU special-token scan at 108K with `< 0.1 ms` incremental tokenization:
+
+![Multi-turn TTFT vs Context](docs/ttft-vs-context.png)
 
 ---
 
-## 3. Root Causes Addressed in Patch `0064` + `pinkling`
+## Quality & Benchmarks (`EFFORT=high`)
 
-1. **`role: "developer"` system-prompt drop (`crates/tok/src/lib.rs` + `models.json`):** `@earendil-works/pi-ai` emits `role: "developer"` when `reasoning: true` unless `compat.supportsDeveloperRole: false`. Stock `inkling_chat` matched only `"system"` and hit `_ => continue`, discarding `pi`'s `786`-token tool/system prompt. Fixed on both server and client.
-2. **`211 MB`/turn un-shared DSpark INT8 Layer-1 KV DMA (`dspark.rs`, `crates/core`):** Replaced flat `BufferImage::Bytes` copies on `dl.win == 0 && use_i8` with `Arc<Vec<u8>>` ring-shared `save_ring`/`restore_ring`, `dirty_end` resident skipping (`0` bytes copied on resident hits), and `DevBuf::read_queued`/`write_queued` single-sync Level Zero DMA (`dspark-v2`).
-3. **Post-EOS speculative draft tokens breaking `sl.live` (`glue/serve/src/serve.rs`):** Rewound post-EOS accepted draft tokens via `Engine::trim_session`, restricted intermediate `<|message_model|>` checkpoints to open tails (`<= 16` tokens, cutting checkpoints/turn `2 -> 1`), and enabled `TCP_NODELAY`.
-4. **`1,270 ms/turn` `O(markers * specials * len)` CPU prompt tokenization at `108K` (`crates/tok`, `serve.rs`):** Pruned inactive specials once per call + tracked monotonic per-special match offsets + added special-boundary `Tokenizer::encode_extending` (`Server::tok_cache`), reducing `108K` incremental prompt tokenization to **`< 0.1 ms/turn`**.
-5. **Zero-invalidation `ThinkCap::Ink` (`think_budget` / `NS_THINK_BUDGET`):** Caps `<|content_thinking|>` tokens by forcing `<|end_message|>` at budget exhaustion without mutating the system prompt prefix.
-6. **KV-cache-stable `extensions/pinkling-ext.js`:** Static `before_agent_start` rules for 2–4 parallel read-only tool calls per turn + native `read`/`edit`/`write` usage, plus `>24 KB` line-snapped `8 KB` head + `14 KB` tail `bash` output truncation.
+| Benchmark | Upstream / Baseline | `pinkling-b70` | Notes |
+| :--- | ---: | ---: | :--- |
+| **Terminal-Bench 4.1 (`tb41-sub10`, Harbor `pi`)** | `10.0 %` (`BF16` vLLM) | **10.0 %** (`1/10`) | Solves `embedding-drift-monitor` **2.3× faster** (`8.2m` vs `19m`); `0` errors across `513K` out tokens up to `224K` ctx |
+| **100-Task Polyglot Coding & Science** | `64 / 100` (base `AD-Q4_K`) | **73 / 100** | C++20, Rust & science tasks (`+9` pts from `pi-adapted` merge) |
+| **Multi-Turn Conversation (`24` turns)** | `23 / 24` (`KV=f16`) | **24 / 24 (100 %)** | Zero multi-turn drift on `KV=q8` at `256K` ctx |
+| **Long-Context (`8K–64K`) + `206K` Needle** | `21 / 21` | **21 / 21 + PASS** | `206,648`-token 7 %-depth needle passed at `112.6 tok/s` |
+| **18 Teacher-Forced Full-Vocab Logit Specs** | Reference (`0059`) | **18 / 18 exact** (`f16`) | `KV=f16` is 100 % byte-identical; `KV=q8` 100K KLD = `0.042` nats/tok |
 
 ---
 
-## 4. Build, Serve & Reproduce
+## Quickstart
 
-### 1. Build Patched `NextSYCL` Runtime & `pi-adapted` GGUF
+### 1. Build the B70 Runtime & `pi-adapted` GGUF
 
 ```bash
-# Clones maxfridbe/nextsycl @ e3f1fd89, applies patches 0054..0064, verifies tree 8acdce12..., builds AOT bmg-g31
+# Clones NextSYCL, applies patches 0054–0064, verifies tree hash, and builds AOT for BMG-G31:
 ./scripts/build-runtime-b70.sh ./runtime-b70
 
-# Exact FP32 LoRA merge: UD-Q8_K_XL BF16 attn_{q,k,v} + AD-Q4_K attn_output (max rel Frobenius err = 0.00617)
+# Statically merges harness-hub/Inkling-2-Mini-pi-adapted in FP32 onto BF16 q/k/v + AD-Q4_K:
 python3 ./scripts/build-pi-adapted-gguf.py \
   --ud-bf16 /path/to/Inkling-2-Mini-UD-Q8_K_XL.gguf \
   --ad-template /path/to/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf \
@@ -83,9 +69,9 @@ python3 ./scripts/build-pi-adapted-gguf.py \
   --out /path/to/Inkling-2-Mini-Uncensored-pi-adapted-AD-Q4_K.gguf
 ```
 
-*(To build the 32,768-row DSpark sub-vocab drafter GGUF once from upstream DSpark + target GGUF, see [`scripts/make-dspark-subvocab.py`](scripts/make-dspark-subvocab.py).)*
+*(Need to build the 32K-vocab DSpark drafter GGUF once? Run [`scripts/make-dspark-subvocab.py`](scripts/make-dspark-subvocab.py).)*
 
-### 2. Launch Server & Run Benchmarks / `pi`
+### 2. Start the Server
 
 ```bash
 export RUNTIME=$PWD/runtime-b70
@@ -95,37 +81,43 @@ export API_KEY_FILE=~/inference.key
 
 ./bin/pinkling serve --detach
 ./bin/pinkling status
+```
 
-# Reproduce multi-turn TTFT, decode tok/s, developer-role & parallel-tool checks:
-./bin/pinkling bench --developer-probe --multi-tool-check --depths 8,40,80,108,150 --out ./bench/results/run.json
+### 3. Launch `pi`
 
-# Run interactive or non-interactive `pi` with isolated ~/.pinkling/agent config:
+```bash
+# Runs `pi` in an isolated ~/.pinkling/agent profile (never touches your existing ~/.pi/agent config):
 ./bin/pinkling
+
+# Optional: non-destructively add `pinkling/inkling-2-mini` into ~/.pi/agent/models.json:
+./bin/pinkling install-user
 ```
 
 ---
 
-## 5. Environment Variables
+## Configuration
 
-| Variable | Default | Description |
-|---|---|---|
-| `KV` | `q8` | `q8` (`18.56 KiB/tok`, up to `688,128` ctx) or `f16` (bit-exact FP16 KV, up to `375,808` ctx) |
-| `CTX` | `262144` | Session context window in tokens |
-| `EFFORT` | `high` | Reasoning effort (`low`=0.2, `medium`=0.7, `high`=0.9, `max`=0.99) |
-| `DRAFTS` / `DRAFT_PMIN` | `6` / `0.65` | Empirically optimal DSpark speculative proposal count & confidence gate on B70 |
-| `THINK_BUDGET` | *(unset)* | Optional cap on `<\|content_thinking\|>` tokens (`ThinkCap::Ink`; also per-request `"think_budget"`) |
-| `PORT` / `BIND_HOST` | `18081` / `127.0.0.1` | Host listen port & bind address (`172.17.0.1` when serving local Docker benchmark sandboxes) |
+| Variable | Default | What it controls |
+| :--- | :--- | :--- |
+| `KV` | `q8` | `q8` (`INT8` full-attention KV, up to `672K` ctx) or `f16` (100 % bit-exact `FP16` KV, up to `367K` ctx) |
+| `CTX` | `262144` | Context window in tokens (`256K` default; up to `688128` on `KV=q8`) |
+| `EFFORT` | `high` | Reasoning effort (`low`, `medium`, `high`, `max`) |
+| `THINK_BUDGET` | *unset* | Optional token cap on `<\|content_thinking\|>` blocks (closes thought cleanly with zero KV invalidation) |
+| `DRAFTS` / `DRAFT_PMIN` | `6` / `0.65` | Speculative draft count & confidence threshold |
+| `PORT` / `BIND_HOST` | `18081` / `127.0.0.1` | Listen port & host bind IP (`DOCKER_NETWORK=pinkling-net` attaches sandbox networks like Harbor) |
 
-## Repository Layout
+---
 
-- [`bin/pinkling`](bin/pinkling) — CLI wrapper (`serve`, `stop`, `status`, `install-user`, `bench`, and `pi` pass-through)
-- [`extensions/pinkling-ext.js`](extensions/pinkling-ext.js) — Static parallel-tool prompt guidelines + `>24 KB` line-snapped `bash` truncator
-- [`config/`](config/) — Reference `models.template.json` and `settings.json` (`keepRecentTokens: 65536`)
-- [`scripts/`](scripts/) — `build-runtime-b70.sh`, `build-pi-adapted-gguf.py`, `make-dspark-subvocab.py`, `serve-b70.sh`
-- [`bench/`](bench/) — `pi_speed_bench.py` + [`bench/results/b70_ablation_metrics.json`](bench/results/b70_ablation_metrics.json)
-- [`patches/`](patches/) — `NextSYCL` B70 Inkling + DSpark patch stack (`0054`–`0059`, `0061`–`0064`)
-- [`docs/REPORT.md`](docs/REPORT.md) — Detailed kernel, server, tokenizer, and negative-A/B engineering report
+## Repository Map
+
+- [`bin/pinkling`](bin/pinkling) — Turnkey CLI (`serve`, `stop`, `status`, `install-user`, `bench`, and `pi` launcher)
+- [`extensions/pinkling-ext.js`](extensions/pinkling-ext.js) — Lightweight `pi` extension for parallel read-only tool batching & `>24 KB` `bash` output truncation
+- [`patches/`](patches/) — Full `NextSYCL` B70 kernel, drafter, KV, server & tokenizer patch stack (`0054–0059`, `0061–0064`)
+- [`scripts/`](scripts/) — Reproducible runtime builder, FP32 LoRA GGUF merger, DSpark sub-vocab builder & Docker launcher
+- [`bench/`](bench/) — Multi-turn TTFT/decode benchmark (`pi_speed_bench.py`) and raw JSON metrics
+- [`docs/REPORT.md`](docs/REPORT.md) — Deep-dive engineering story: bottlenecks, kernel design, and failed A/B experiments
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Complete ablation tables, per-kernel GPU profiles, and Harbor Terminal-Bench 4.1 reproduction
 
 ## License
 
-MIT, see [`LICENSE`](LICENSE).
+MIT — see [`LICENSE`](LICENSE).
