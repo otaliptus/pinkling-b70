@@ -4,9 +4,10 @@
 Measures:
   1. Multi-turn OpenAI-completions `pi` tool-calling loops (`anchor + 3 consecutive tool turns`)
      at configurable context depths (default: 8K, 40K, 80K, 108K; supports 150K+ on 256K+ servers)
-     using deterministic synthetic multi-file coding transcripts (or an optional `--events-jsonl`
-     `pi` trace), recording client TTFT, turn wall time, decode tok/s, and optional Docker server
-     request logs (`reused`, `source = live|cache|disk|none`, `checkpoints_saved`, `drafts`).
+     using deterministic synthetic multi-file coding transcripts sized in real prompt tokens,
+     recording the measured anchor depth, client TTFT, turn wall time, decode tok/s, and optional
+     Docker server request logs (`reused`, `source = live|cache|disk|none`, `checkpoints_saved`,
+     `drafts`).
   2. `--developer-probe`: verifies `role: "developer"` system instructions are preserved.
   3. `--multi-tool-check`: verifies parallel multi-tool (`2+` tool_calls in one turn + `2+` tool
      results) round-trip formatting and `live` KV prefix reuse.
@@ -107,8 +108,51 @@ REQ_LOG_RE = re.compile(
 )
 
 
+# Prompt-token cost of the synthetic transcript, measured as `usage.prompt_tokens` on the
+# Inkling-2-Mini tokenizer + chat template with PI_TOOLS_SCHEMA attached. Sizing from these (rather
+# than a chars/token guess: this code-heavy text runs ~2.1 chars/token, not 4) keeps `--depths`
+# honest; `main` still reports the measured depth and warns if it drifts from the target.
+SYN_BASE_TOKENS = 548  # system + user + tool schema + template
+SYN_EXCHANGE_TOKENS = 113  # assistant `read` call + tool-result framing + module header
+SYN_FN_TOKENS = 120  # one synthetic route handler
+SYN_FNS_PER_MODULE = 28
+
+
+def synthetic_exchange(step: int, n_fns: int = SYN_FNS_PER_MODULE) -> list[dict[str, Any]]:
+    """One deterministic `read` tool call plus its result: a module of `n_fns` route handlers."""
+    mod = f"src/service/module_{step:03d}.py"
+    cid = f"call_syn_{step}"
+    lines = [
+        f"# {mod} — deterministic synthetic module #{step}",
+        "from __future__ import annotations",
+        "import hashlib, hmac, json, sqlite3, time",
+    ]
+    for fn_i in range(n_fns):
+        lines.append(
+            f"def handle_route_{step}_{fn_i}(ctx, payload: dict) -> dict:\n"
+            f"    key = f'item:{step}:{fn_i}:' + str(payload.get('id', 0))\n"
+            f"    digest = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]\n"
+            f"    return {{'ok': True, 'route': '{step}.{fn_i}', 'sig': digest, 'ts': int(payload.get('ts', 0))}}"
+        )
+    return [
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": f"Reading {mod} next to check route handlers and signature checks.",
+            "tool_calls": [
+                {
+                    "id": cid,
+                    "type": "function",
+                    "function": {"name": "read", "arguments": json.dumps({"path": mod, "offset": 1, "limit": 200})},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": cid, "content": "\n".join(lines)},
+    ]
+
+
 def make_synthetic_prefix(target_tokens: int) -> list[dict[str, Any]]:
-    """Build a deterministic multi-turn `pi` tool-calling conversation of ~target_tokens."""
+    """Build a deterministic multi-turn `pi` tool-calling conversation of ~target_tokens prompt tokens."""
     msgs: list[dict[str, Any]] = [
         {
             "role": "system",
@@ -125,42 +169,17 @@ def make_synthetic_prefix(target_tokens: int) -> list[dict[str, Any]]:
             ),
         },
     ]
-    # Roughly ~4 chars/token; each synthetic exchange is ~1,600 tokens (~6,400 chars).
-    approx_tokens = 120
+    full = SYN_EXCHANGE_TOKENS + SYN_FNS_PER_MODULE * SYN_FN_TOKENS
+    remaining = target_tokens - SYN_BASE_TOKENS
     step = 0
-    while approx_tokens < max(600, target_tokens - 900):
-        mod = f"src/service/module_{step:03d}.py"
-        cid = f"call_syn_{step}"
-        lines = [
-            f"# {mod} — deterministic synthetic module #{step}",
-            "from __future__ import annotations",
-            "import hashlib, hmac, json, sqlite3, time",
-        ]
-        for fn_i in range(28):
-            lines.append(
-                f"def handle_route_{step}_{fn_i}(ctx, payload: dict) -> dict:\n"
-                f"    key = f'item:{step}:{fn_i}:' + str(payload.get('id', 0))\n"
-                f"    digest = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]\n"
-                f"    return {{'ok': True, 'route': '{step}.{fn_i}', 'sig': digest, 'ts': int(payload.get('ts', 0))}}"
-            )
-        blob = "\n".join(lines)
-        msgs.append(
-            {
-                "role": "assistant",
-                "content": None,
-                "reasoning_content": f"Reading {mod} next to check route handlers and signature checks.",
-                "tool_calls": [
-                    {
-                        "id": cid,
-                        "type": "function",
-                        "function": {"name": "read", "arguments": json.dumps({"path": mod, "offset": 1, "limit": 200})},
-                    }
-                ],
-            }
-        )
-        msgs.append({"role": "tool", "tool_call_id": cid, "content": blob})
-        approx_tokens += len(blob) // 4 + 90
+    while remaining >= full:
+        msgs.extend(synthetic_exchange(step))
+        remaining -= full
         step += 1
+    # A shorter last module lands the prefix within about half a handler of the target.
+    n_fns = min(SYN_FNS_PER_MODULE, round((remaining - SYN_EXCHANGE_TOKENS) / SYN_FN_TOKENS))
+    if n_fns >= 1:
+        msgs.extend(synthetic_exchange(step, n_fns))
     return msgs
 
 
@@ -356,7 +375,7 @@ def main() -> None:
     ap.add_argument("--key-file", default=os.environ.get("API_KEY_FILE", ""))
     ap.add_argument("--model", default="inkling-2-mini")
     ap.add_argument("--container", default=os.environ.get("PINKLING_CONTAINER", "pinkling-b70-18081"))
-    ap.add_argument("--depths", default="8,40,80,108", help="Comma-separated target depths in K tokens (e.g. 8,40,80,108,150)")
+    ap.add_argument("--depths", default="8,40,80,108", help="Comma-separated target depths in K (x1024) prompt tokens (e.g. 8,40,80,108,150)")
     ap.add_argument("--turns", type=int, default=3, help="Consecutive tool turns after anchor at each depth")
     ap.add_argument("--effort", default="high", choices=("low", "medium", "high", "max"))
     ap.add_argument("--developer-probe", action="store_true")
@@ -377,7 +396,8 @@ def main() -> None:
         report["multi_tool_check"] = run_multi_tool_check(args.url, key, args.model, args.container)
 
     for dk in [int(x.strip()) for x in args.depths.split(",") if x.strip()]:
-        msgs = make_synthetic_prefix(dk * 1024)
+        target_tokens = dk * 1024
+        msgs = make_synthetic_prefix(target_tokens)
         anchor = stream_chat(
             args.url,
             key,
@@ -394,6 +414,14 @@ def main() -> None:
             },
         )
         anchor["server"] = latest_container_log(args.container)
+        anchor_tokens = anchor["prompt_tokens"]
+        if abs(anchor_tokens - target_tokens) > 0.10 * target_tokens:
+            print(
+                f"WARNING: --depths {dk} asked for ~{target_tokens} prompt tokens but the server counted "
+                f"{anchor_tokens}; the SYN_* token costs do not match this model/template. "
+                "Rows below are labelled with the measured depth.",
+                file=sys.stderr,
+            )
         turn_records = []
         for t_idx in range(args.turns):
             tcs = anchor["tool_calls"] if t_idx == 0 else turn_records[-1]["tool_calls"]
@@ -446,11 +474,14 @@ def main() -> None:
         mean_tps = statistics.mean(srv_tps) if srv_tps else statistics.mean(r["client_decode_tok_s"] for r in turn_records)
         sources = "/".join((r["server"]["source"] if r.get("server") else "?") for r in turn_records)
         print(
-            f"[{dk:3d}K] prompt={turn_records[-1]['prompt_tokens']:6d} | "
+            f"[{anchor_tokens / 1000:5.1f}K] target={dk}K anchor={anchor_tokens:6d} "
+            f"last_turn={turn_records[-1]['prompt_tokens']:6d} | "
             f"mean_TTFT={mean_ttft:.3f}s | mean_wall={mean_wall:.2f}s | "
             f"decode={mean_tps:.2f} tok/s | sources={sources}"
         )
         report["depths"][f"{dk}k"] = {
+            "target_tokens": target_tokens,
+            "anchor_tokens": anchor_tokens,
             "mean_ttft_s": round(mean_ttft, 4),
             "mean_wall_s": round(mean_wall, 4),
             "mean_decode_tok_s": round(mean_tps, 2),
