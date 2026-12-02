@@ -24,7 +24,7 @@ Usage:
 Environment:
   API_KEY_FILE / PINKLING_API_KEY   Bearer token file or raw token for the local server
   RUNTIME, TARGET, DRAFT            Paths used by `pinkling serve` (see `scripts/serve-b70.sh --help`)
-  PORT (18081), CTX (262144), KV (q8|f16), EFFORT (low|medium|high|max), PINKLING_BUDGET_SECS
+  PORT (18081), BIND_HOST (127.0.0.1), CTX (262144), KV (q8|f16), EFFORT (low|medium|high|max)
 EOF
 }
 

@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
-results/
+results/*
+!bench/results/
+!bench/results/b70_ablation_metrics.json
 *.log
 *.key
 .env

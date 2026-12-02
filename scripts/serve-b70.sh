@@ -13,7 +13,8 @@ Required environment variables (or place files in ./runtime-b70 and ./models):
   API_KEY_FILE     File containing the HTTP Bearer key
 
 Optional tuning knobs:
-  PORT             Host loopback port (default: 18081)
+  PORT             Host port (default: 18081)
+  BIND_HOST        Host bind IP (default: 127.0.0.1; set 172.17.0.1 or 0.0.0.0 for Docker sandboxes)
   KV               Target full-attention KV format: q8 (default, 153-174 tok/s, up to 672K ctx) or f16 (bit-exact)
   CTX              Context window in tokens (default: 262144; max 688128 on q8 w/ DSpark, 375808 on f16)
   EFFORT           Server default reasoning effort: low | medium | high | max (default: high = 0.9)
@@ -35,6 +36,7 @@ draft=$(realpath -e "${DRAFT:?set DRAFT to dspark-Inkling-2-Mini-Q8_0-sub32k-unc
 key_file=$(realpath -e "${API_KEY_FILE:?set API_KEY_FILE to a bearer key file}")
 
 port=${PORT:-18081}
+bind_host=${BIND_HOST:-127.0.0.1}
 kv=${KV:-q8}
 context=${CTX:-262144}
 effort=${EFFORT:-high}
@@ -61,7 +63,7 @@ fi
 
 if [[ ${DETACH:-0} == 1 ]]; then
     docker run "${docker_flags[@]}" \
-        --device "$dev" -p "127.0.0.1:$port:18081" \
+        --device "$dev" -p "$bind_host:$port:18081" \
         --mount "type=bind,src=$runtime,dst=/runtime,readonly" \
         --mount "type=bind,src=$target,dst=/models/inkling.gguf,readonly" \
         --mount "type=bind,src=$draft,dst=/models/dspark.gguf,readonly" \
@@ -78,9 +80,11 @@ if [[ ${DETACH:-0} == 1 ]]; then
                 --ctx "$1" --prompt-cache-mib "$2" --parallel 1 --host 0.0.0.0 --port 18081 --effort "$3"
         ' -- "$context" "$cache_mib" "$effort" >/dev/null
 
-    echo -n "Waiting for $name on http://127.0.0.1:$port/health "
+    health_host=$bind_host
+    [[ $health_host == 0.0.0.0 ]] && health_host=127.0.0.1
+    echo -n "Waiting for $name on http://$health_host:$port/health "
     for _ in $(seq 1 90); do
-        if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+        if curl -sf "http://$health_host:$port/health" >/dev/null 2>&1; then
             echo " ready."
             exit 0
         fi
@@ -93,7 +97,7 @@ if [[ ${DETACH:-0} == 1 ]]; then
 fi
 
 exec docker run "${docker_flags[@]}" \
-    --device "$dev" -p "127.0.0.1:$port:18081" \
+    --device "$dev" -p "$bind_host:$port:18081" \
     --mount "type=bind,src=$runtime,dst=/runtime,readonly" \
     --mount "type=bind,src=$target,dst=/models/inkling.gguf,readonly" \
     --mount "type=bind,src=$draft,dst=/models/dspark.gguf,readonly" \
