@@ -13,8 +13,8 @@ Fast, local [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent
 | Context | Decode Speed (`pi` avg) | Cold Prefill | Multi-Turn TTFT | KV Cache Hit Rate |
 | :--- | ---: | ---: | ---: | ---: |
 | **16K** | **190 tok/s** *(251 peak)* | **2,095 tok/s** | **0.45 s** | **99 %** |
-| **40K** | **174 tok/s** | **2,114 tok/s** | **0.66 s** | **99 %** |
-| **100K** | **153 tok/s** | **1,899 tok/s** *(52 s cold)* | **0.80 s** | **99 %** |
+| **40K** | **150 tok/s** | **2,114 tok/s** | **0.66 s** | **99 %** |
+| **100K** | **146 tok/s** | **1,899 tok/s** *(52 s cold)* | **0.80 s** | **99 %** |
 | **150K** | **128 tok/s** | **1,624 tok/s** | **0.68 s** | **99 %** |
 | **200K+** | **109 tok/s** | **1,481 tok/s** | **0.60 s** | **99 %** |
 
